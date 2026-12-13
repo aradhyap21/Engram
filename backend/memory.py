@@ -551,21 +551,31 @@ def _local_insert_resolved_node(content: str, entity_type: str, kwargs: dict) ->
     aliases = json.dumps(kwargs.get("aliases", []))
     embedding = json.dumps(kwargs.get("embedding", [])) if kwargs.get("embedding") else None
     
-    cursor.execute(
-        '''INSERT INTO nodes (
-            id, content, entity_type, canonical_name, aliases, embedding, 
-            pending_review, source_mention, model_used, decided_at, reasoning,
-            strength, access_count, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-        (
-            node_id, content, entity_type, 
-            kwargs.get("canonical_name"), aliases, embedding,
-            1 if kwargs.get("pending_review") else 0,
-            kwargs.get("source_mention"), kwargs.get("model_used"), kwargs.get("decided_at"),
-            kwargs.get("reasoning"),
-            1.0, 0, now_iso
+    try:
+        cursor.execute(
+            '''INSERT INTO nodes (
+                id, content, entity_type, canonical_name, aliases, embedding, 
+                pending_review, source_mention, model_used, decided_at, reasoning,
+                strength, access_count, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+            (
+                node_id, content, entity_type, 
+                kwargs.get("canonical_name"), aliases, embedding,
+                1 if kwargs.get("pending_review") else 0,
+                kwargs.get("source_mention"), kwargs.get("model_used"), kwargs.get("decided_at"),
+                kwargs.get("reasoning"),
+                1.0, 0, now_iso
+            )
         )
-    )
+    except sqlite3.IntegrityError:
+        # A node with this exact name already exists (content is UNIQUE
+        # locally): return it rather than failing the whole ingestion.
+        cursor.execute("SELECT * FROM nodes WHERE content = ?", (content,))
+        existing = cursor.fetchone()
+        conn.close()
+        if existing is None:
+            raise
+        return dict(existing)
     conn.commit()
     cursor.execute("SELECT * FROM nodes WHERE id = ?", (node_id,))
     res = dict(cursor.fetchone())

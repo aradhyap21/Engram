@@ -35,18 +35,22 @@ from . import upload
 from .rlm.routes import router as rlm_router
 from .entity_resolution_v2 import resolve_entity, EntityCandidate
 from .conflict_detection import detect_conflicts
+from . import normalize
+import logging
 import json
 from datetime import datetime, timezone
+
+logger = logging.getLogger("engram.ingest")
 
 RELATION_CLASSIFICATION = {
     "causes": "cumulative",
     "developed": "cumulative",
-    "relates": "cumulative",
-    "related": "cumulative",
+    "related_to": "cumulative",
     "subentity_of": "cumulative",
     "lives_in": "exclusive",
     "current_employer": "exclusive",
     "marital_status": "exclusive",
+    "married_to": "exclusive",
     "job_title": "exclusive",
     "worked_at": "cumulative",
     "friend_of": "cumulative",
@@ -165,170 +169,197 @@ class ReviewDecision(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-def _upsert_entities(entities: list[str], context: str) -> list[dict]:
+def _node_names(node: dict) -> list[str]:
+    """A stored node's name, canonical name and aliases."""
+    return [
+        node.get("content") or "",
+        node.get("canonical_name") or "",
+        *memory._parse_aliases(node.get("aliases")),
+    ]
+
+
+def _to_candidate(node: dict) -> EntityCandidate:
+    return EntityCandidate(
+        id=node["id"],
+        canonical_name=node.get("canonical_name") or node["content"],
+        type=node.get("entity_type") or "concept",
+        aliases=memory._parse_aliases(node.get("aliases")),
+        sample_context=node.get("source_mention") or "",
+    )
+
+
+def _create_node(name: str, entity_type: str, embedding: list[float], context: str, *,
+                 pending_review: bool, reasoning: str, canonical_name: str | None = None,
+                 aliases: list[str] | None = None, provenance=None) -> dict:
+    return memory.insert_resolved_node(
+        content=name,
+        entity_type=entity_type,
+        embedding=embedding,
+        canonical_name=canonical_name or name,
+        aliases=aliases or [],
+        pending_review=pending_review,
+        source_mention=provenance.source_mention if provenance else context[:500],
+        model_used=provenance.model_used if provenance else None,
+        decided_at=provenance.decided_at if provenance else None,
+        reasoning=reasoning,
+    )
+
+
+def _resolve_entity(name: str, entity_type: str, context: str) -> dict:
     """
-    Resolve and upsert each entity string as a node and return the list of node dicts.
+    Find or create the node for one extracted entity and return it.
 
-    Args:
-        entities: List of entity name strings from the LLM extraction.
-        context: The original text context for resolution.
-
-    Returns:
-        List of node dicts as returned by ``memory.upsert_node`` or ``memory.insert_resolved_node``.
+    1. Embed the name and fetch similar nodes.
+    2. If one of them already has this exact name or alias, reuse it without
+       an LLM call (this also avoids duplicate names).
+    3. Otherwise ask entity resolution to MERGE / CREATE_NEW /
+       RELATED_SUBENTITY / NEEDS_REVIEW.
+    Nothing is dropped: if resolution fails, or names a merge target that
+    does not exist, the entity is stored and flagged for review.
     """
-    stored: list[dict] = []
-    for entity in entities:
-        # 1. Generate embedding
-        try:
-            emb = ai.extract_embedding(entity)
-        except Exception:
-            # Fallback to standard upsert if embedding fails
-            node = memory.upsert_node(entity, "entity")
-            stored.append(node)
-            continue
+    try:
+        embedding = ai.extract_embedding(name)
+    except Exception as exc:
+        logger.warning("Embedding failed for %r (%s); storing without resolution", name, exc)
+        return memory.upsert_node(name, entity_type)
 
-        # 2. Find candidates
-        raw_cands = memory.get_similar_candidates(emb, threshold=0.60)
-        candidates = []
-        for c in raw_cands:
-            aliases_raw = c.get("aliases")
-            if isinstance(aliases_raw, str):
-                try:
-                    aliases_list = json.loads(aliases_raw)
-                except (json.JSONDecodeError, TypeError):
-                    aliases_list = []
-            else:
-                aliases_list = aliases_raw or []
-                
-            candidates.append(
-                EntityCandidate(
-                    id=c["id"],
-                    canonical_name=c.get("canonical_name") or c["content"],
-                    type=c.get("entity_type", "entity"),
-                    aliases=aliases_list,
-                    sample_context=c.get("source_mention") or "",
-                )
-            )
-            
-        # 3. Resolve
+    similar = memory.get_similar_candidates(embedding, threshold=0.60)
+    key = normalize.name_key(name)
+    for node in similar:
+        if key in {normalize.name_key(n) for n in _node_names(node)}:
+            return node
+
+    try:
         res = resolve_entity(
-            mention_name=entity,
-            mention_type="entity",
+            mention_name=name,
+            mention_type=entity_type,
             context=context,
-            candidates=candidates,
-            model="meta/llama-3.1-70b-instruct"
+            candidates=[_to_candidate(c) for c in similar],
+            model="meta/llama-3.1-70b-instruct",
         )
-        
-        # 4. Branch on decision
-        if res.decision == "MERGE":
-            memory.update_node_aliases(res.merge_target_id, res.aliases_to_add)
-            existing_node = next((c for c in raw_cands if c["id"] == res.merge_target_id), None)
-            if existing_node:
-                existing_node["content"] = entity
-                stored.append(existing_node)
-        else:
-            new_node = memory.insert_resolved_node(
-                content=entity,
-                entity_type="entity",
-                embedding=emb,
-                canonical_name=res.canonical_name,
-                aliases=res.aliases_to_add,
-                pending_review=(res.decision == "NEEDS_REVIEW"),
-                source_mention=res.provenance.source_mention,
-                model_used=res.provenance.model_used,
-                decided_at=res.provenance.decided_at,
-                reasoning=res.reasoning
-            )
-            stored.append(new_node)
-            
-            if res.decision == "RELATED_SUBENTITY" and res.related_subentity_of:
-                try:
-                    memory.insert_edge(new_node["id"], res.related_subentity_of, "subentity_of")
-                except Exception:
-                    pass
+    except Exception as exc:
+        logger.warning("Entity resolution failed for %r (%s); flagged for review", name, exc)
+        return _create_node(name, entity_type, embedding, context, pending_review=True,
+                           reasoning=f"Entity resolution failed: {exc}")
 
-    return stored
+    if res.decision == "MERGE":
+        target = next((c for c in similar if c["id"] == res.merge_target_id), None)
+        if target is None:
+            target = memory.get_node(res.merge_target_id)
+        if target is not None:
+            memory.update_node_aliases(target["id"], [name, *res.aliases_to_add])
+            return target
+        logger.warning("Resolution merged %r into unknown node %s; flagged for review",
+                       name, res.merge_target_id)
+        return _create_node(name, entity_type, embedding, context, pending_review=True,
+                           reasoning=f"Merge target {res.merge_target_id} not found. {res.reasoning}",
+                           provenance=res.provenance)
+
+    node = _create_node(name, entity_type, embedding, context,
+                        pending_review=(res.decision == "NEEDS_REVIEW"),
+                        reasoning=res.reasoning, canonical_name=res.canonical_name,
+                        aliases=res.aliases_to_add, provenance=res.provenance)
+    if res.decision == "RELATED_SUBENTITY" and res.related_subentity_of:
+        try:
+            memory.insert_edge(node["id"], res.related_subentity_of, "subentity_of")
+        except Exception as exc:
+            logger.warning("Could not link %r as sub-entity of %s: %s", name, res.related_subentity_of, exc)
+    return node
+
+
+def _upsert_entities(entities: list[str], context: str, entity_types: dict[str, str] | None = None) -> dict[str, dict]:
+    """
+    Resolve every extracted entity to a node.
+
+    Returns ``{name_key: node}`` so relationships can find their endpoints
+    however the LLM capitalised or punctuated them.
+    """
+    entity_types = entity_types or {}
+    resolved: dict[str, dict] = {}
+    for name in entities:
+        key = normalize.name_key(name)
+        if not key or key in resolved:
+            continue
+        entity_type = normalize.normalize_entity_type(entity_types.get(name))
+        resolved[key] = _resolve_entity(normalize.clean_name(name), entity_type, context)
+    return resolved
 
 
 def _insert_relationships(
     relationships: list[dict],
-    content_to_id: dict[str, str],
+    nodes_by_key: dict[str, dict],
     context: str,
-) -> int:
+) -> tuple[int, int]:
     """
-    Insert edges for each relationship dict and return the count of stored edges.
+    Insert an edge for each relationship and return ``(stored, skipped)``.
 
-    Self-loops are silently skipped. Missing node UUIDs are also skipped.
-
-    Args:
-        relationships:  List of relationship dicts with keys ``from``, ``to``, ``type``.
-        content_to_id:  Mapping from entity content string → node UUID.
-        context:        The original context string (fact text).
-
-    Returns:
-        Number of edges successfully inserted.
+    Relation types are normalised so exclusive relations (lives_in,
+    current_employer, …) reach conflict detection. If conflict detection
+    itself fails, the edge is stored anyway and a warning is logged.
+    Skipped relationships (unknown endpoint, self-loop) are logged.
     """
-    edges_stored = 0
+    stored = skipped = 0
     now_iso = datetime.now(timezone.utc).isoformat()
+
     for rel in relationships:
-        from_id = content_to_id.get(rel.get("from", ""))
-        to_id = content_to_id.get(rel.get("to", ""))
-        rel_type = rel.get("type", "related")
-
-        if from_id is None or to_id is None:
+        source = nodes_by_key.get(normalize.name_key(rel.get("from")))
+        target = nodes_by_key.get(normalize.name_key(rel.get("to")))
+        if source is None or target is None:
+            logger.warning("Skipped relationship %r -> %r: endpoint not resolved", rel.get("from"), rel.get("to"))
+            skipped += 1
             continue
-            
-        classification = RELATION_CLASSIFICATION.get(rel_type, "cumulative")
+        from_id, to_id = source["id"], target["id"]
+        if from_id == to_id:
+            logger.info("Skipped relationship %r -> %r: both resolve to the same node", rel.get("from"), rel.get("to"))
+            skipped += 1
+            continue
 
-        try:
-            if classification == "exclusive":
-                active_edges = memory.get_active_edges(from_id, rel_type)
-                if active_edges:
-                    result = detect_conflicts(
+        rel_type = normalize.normalize_relation(rel.get("type"))
+        valid_at = normalize.normalize_valid_at(rel.get("valid_at"))
+        edge_kwargs = {"fact_text": context, "valid_at": valid_at}
+
+        conflicts = []
+        active_edges: list[dict] = []
+        if RELATION_CLASSIFICATION.get(rel_type, "cumulative") == "exclusive":
+            active_edges = memory.get_active_edges(from_id, rel_type)
+            if active_edges:
+                try:
+                    conflicts = detect_conflicts(
                         entity_id=from_id,
                         relation_type=rel_type,
                         new_fact_text=context,
                         ingestion_timestamp=now_iso,
-                        existing_edges=active_edges
+                        existing_edges=active_edges,
+                        extracted_valid_at=valid_at,
+                    ).conflicts
+                except Exception as exc:
+                    logger.warning("Conflict detection failed for %s/%s (%s); storing the edge without it",
+                                   from_id, rel_type, exc)
+
+        insert_new = not conflicts  # no conflicts: plain insert
+        invalid_new_at = None
+        for conflict in conflicts:
+            if conflict.action == "INVALIDATE_EXISTING":
+                memory.update_edge_invalid_at(conflict.existing_edge_id, conflict.invalid_at)
+                insert_new = True
+            elif conflict.action == "INVALIDATE_NEW":
+                insert_new, invalid_new_at = True, conflict.invalid_at
+            elif conflict.action == "KEEP_BOTH":
+                insert_new = True
+            elif conflict.action == "MERGE_FACTS":
+                existing = next((e for e in active_edges if e["id"] == conflict.existing_edge_id), None)
+                if existing:
+                    memory.update_edge_fact_text(
+                        conflict.existing_edge_id, f"{existing.get('fact_text', '')} | {context}"
                     )
 
-                    inserted_new = False
-                    for conflict in result.conflicts:
-                        if conflict.action == "INVALIDATE_EXISTING":
-                            memory.update_edge_invalid_at(conflict.existing_edge_id, conflict.invalid_at)
-                            if not inserted_new:
-                                memory.insert_edge(from_id, to_id, rel_type, fact_text=context)
-                                inserted_new = True
-                                edges_stored += 1
-                        elif conflict.action == "INVALIDATE_NEW":
-                            if not inserted_new:
-                                memory.insert_edge(from_id, to_id, rel_type, fact_text=context, invalid_at=conflict.invalid_at)
-                                inserted_new = True
-                                edges_stored += 1
-                        elif conflict.action == "KEEP_BOTH":
-                            if not inserted_new:
-                                memory.insert_edge(from_id, to_id, rel_type, fact_text=context)
-                                inserted_new = True
-                                edges_stored += 1
-                        elif conflict.action == "MERGE_FACTS":
-                            existing_edge = next((e for e in active_edges if e["id"] == conflict.existing_edge_id), None)
-                            if existing_edge:
-                                merged_text = f"{existing_edge.get('fact_text', '')} | {context}"
-                                memory.update_edge_fact_text(conflict.existing_edge_id, merged_text)
-                    
-                    if not result.conflicts and not inserted_new:
-                        memory.insert_edge(from_id, to_id, rel_type, fact_text=context)
-                        edges_stored += 1
-                else:
-                    memory.insert_edge(from_id, to_id, rel_type, fact_text=context)
-                    edges_stored += 1
-            else:
-                memory.insert_edge(from_id, to_id, rel_type, fact_text=context)
-                edges_stored += 1
-        except ValueError:
-            # Self-loop — skip silently (Req 6.4)
-            continue
-    return edges_stored
+        if insert_new:
+            try:
+                memory.insert_edge(from_id, to_id, rel_type, invalid_at=invalid_new_at, **edge_kwargs)
+                stored += 1
+            except ValueError:  # self-loop guard in memory
+                skipped += 1
+    return stored, skipped
 
 
 # ---------------------------------------------------------------------------
@@ -350,13 +381,24 @@ def health_check():
 def _ingest_text(text: str) -> dict:
     """Run the full ingestion pipeline on *text* and return storage counts."""
     extraction = ai.extract_entities(text)
-    stored_nodes = _upsert_entities(extraction.get("entities", []), text)
-    content_to_id: dict[str, str] = {n["content"]: n["id"] for n in stored_nodes}
-    edges_stored = _insert_relationships(extraction.get("relationships", []), content_to_id, text)
+    names = list(extraction.get("entities", []))
+    # Endpoints the LLM used in relationships but left out of "entities".
+    known = {normalize.name_key(n) for n in names}
+    for rel in extraction.get("relationships", []):
+        for end_name in (rel.get("from"), rel.get("to")):
+            key = normalize.name_key(end_name)
+            if key and key not in known:
+                known.add(key)
+                names.append(normalize.clean_name(end_name))
+
+    nodes_by_key = _upsert_entities(names, text, extraction.get("entity_types", {}))
+    edges_stored, skipped = _insert_relationships(extraction.get("relationships", []), nodes_by_key, text)
+    node_ids = list(dict.fromkeys(n["id"] for n in nodes_by_key.values()))
     return {
-        "nodes_stored": len(stored_nodes),
+        "nodes_stored": len(node_ids),
         "edges_stored": edges_stored,
-        "node_ids": [n["id"] for n in stored_nodes],
+        "relationships_skipped": skipped,
+        "node_ids": node_ids,
     }
 
 
@@ -429,7 +471,7 @@ async def upload_memory(file: UploadFile = File(...)):
     if not chunks:
         return JSONResponse(status_code=422, content={"error": "No text could be extracted from the document."})
 
-    totals = {"nodes_stored": 0, "edges_stored": 0, "node_ids": []}
+    totals = {"nodes_stored": 0, "edges_stored": 0, "relationships_skipped": 0, "node_ids": []}
     failed = 0
     try:
         for chunk in chunks:
@@ -440,6 +482,7 @@ async def upload_memory(file: UploadFile = File(...)):
                 continue
             totals["nodes_stored"] += result["nodes_stored"]
             totals["edges_stored"] += result["edges_stored"]
+            totals["relationships_skipped"] += result.get("relationships_skipped", 0)
             totals["node_ids"].extend(result["node_ids"])
     except RuntimeError as exc:
         return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})

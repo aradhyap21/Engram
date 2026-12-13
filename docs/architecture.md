@@ -36,20 +36,42 @@ backend/main.py ── FastAPI routes, CORS, error mapping
   - `POST /rlm/query` → see [rlm/query-structure.md](rlm/query-structure.md)
 - Error mapping: `ValueError` → 422, `RuntimeError` → 503, anything else → 500.
 
-### Ingestion pipeline (`POST /memory`)
-1. **Extraction** — `ai.extract_entities` returns `{entities, relationships}`.
-2. **Entity resolution** — each entity is embedded (`nvidia/nv-embedqa-e5-v5`);
-   `memory.get_similar_candidates` returns nodes above cosine similarity 0.60;
-   `entity_resolution_v2.resolve_entity` scores them with the LLM and decides:
-   - `MERGE` — add aliases to the existing node
-   - `CREATE_NEW` — insert a new node
-   - `RELATED_SUBENTITY` — insert a new node plus a `subentity_of` edge
-   - `NEEDS_REVIEW` — insert a new node flagged `pending_review`
-3. **Conflict detection** — relations classified as *exclusive* in
-   `RELATION_CLASSIFICATION` (`lives_in`, `current_employer`, `marital_status`,
-   `job_title`) are checked against active edges. The LLM chooses
-   `INVALIDATE_EXISTING`, `INVALIDATE_NEW`, `KEEP_BOTH` or `MERGE_FACTS`.
-   Edges carry `valid_at` / `invalid_at` / `fact_text`, so history is preserved.
+### Ingestion pipeline (`POST /memory`, `main._ingest_text`)
+1. **Extraction** — `ai.extract_entities` asks the LLM for typed entities and
+   relationships with an optional `valid_at`, then normalises the output
+   (`backend/normalize.py`):
+   - names are trimmed and de-duplicated case-insensitively;
+   - entity types are mapped onto `person, organization, place, event, concept,
+     technology, product, work, other` (`company` → organization, `city` → place…);
+   - relation types are snake_cased and synonyms folded onto canonical names
+     (`Lives In`, `resides in`, `moved to` → `lives_in`; `works at`, `employed by`
+     → `current_employer`; `worked for` → `worked_at`; `spouse of` → `married_to`);
+   - `valid_at` ("2024", "2024-03", "2024-03-15") becomes an ISO timestamp;
+   - relationship endpoints missing from the entity list are added to it, and
+     malformed relationships and self-loops are dropped.
+   Returns `{entities: [name], entity_types: {name: type}, relationships: [{from, to, type, valid_at}]}`.
+2. **Entity resolution** (`main._resolve_entity`) — each entity is embedded
+   (`nvidia/nv-embedqa-e5-v5`) and `memory.get_similar_candidates` returns nodes
+   above cosine similarity 0.60.
+   - If a candidate already has this exact name, canonical name or alias, it is
+     reused with no LLM call.
+   - Otherwise `entity_resolution_v2.resolve_entity` scores the candidates and decides
+     `MERGE` (the mention becomes an alias of the target), `CREATE_NEW`,
+     `RELATED_SUBENTITY` (new node plus a `subentity_of` edge) or `NEEDS_REVIEW`
+     (new node flagged `pending_review`).
+   - Nothing is dropped: if resolution fails, or merges into a node that does not
+     exist, the entity is stored and flagged for review. If embedding fails it is
+     stored with a plain upsert.
+3. **Relationships** (`main._insert_relationships`) — endpoints are matched by
+   normalised name. Relations classified as *exclusive* in `RELATION_CLASSIFICATION`
+   (`lives_in`, `current_employer`, `job_title`, `marital_status`, `married_to`) go
+   through conflict detection with the extracted `valid_at`; the LLM chooses
+   `INVALIDATE_EXISTING`, `INVALIDATE_NEW`, `KEEP_BOTH` or `MERGE_FACTS`. If conflict
+   detection fails the edge is stored anyway. Edges carry `valid_at`, `invalid_at`
+   and `fact_text`, so history is preserved.
+4. **Response** — `{nodes_stored, edges_stored, relationships_skipped, node_ids}`.
+   Skipped relationships (both ends resolve to the same node) and every fallback
+   above are logged on the `engram.ingest` logger.
 
 ### Retrieval (`graph.py`, `main._find_paths`)
 1. **Find where to start.** The query's entities are matched against node names

@@ -11,6 +11,8 @@ import re
 from openai import OpenAI
 from dotenv import load_dotenv
 
+from . import normalize
+
 # Load .env at module level so NVIDIA_API_KEY is available
 load_dotenv()
 
@@ -32,9 +34,20 @@ client = OpenAI(
 # ---------------------------------------------------------------------------
 
 _EXTRACTION_PROMPT = """\
-Extract all entities and their relationships from this text.
-Return JSON only with no additional text, explanation, or markdown:
-{{"entities": ["entity1", "entity2"], "relationships": [{{"from": "entity1", "to": "entity2", "type": "relationship_type"}}]}}
+Extract the entities and the relationships between them from the text below.
+
+Return JSON only, with no explanation or markdown, in exactly this shape:
+{{"entities": [{{"name": "Ada Lovelace", "type": "person"}}],
+  "relationships": [{{"from": "Ada Lovelace", "to": "Analytical Engine", "type": "wrote_about", "valid_at": "1843"}}]}}
+
+Rules:
+- "type" of an entity is one of: person, organization, place, event, concept, technology, product, work, other.
+- Use each entity's full, most specific name, written the same way everywhere it appears.
+- Every "from" and "to" must be the name of an entity in "entities".
+- Relationship "type" is a short snake_case verb phrase in the present tense for facts that are
+  true now (lives_in, works_at, causes, invented) and past tense for facts that ended (lived_in, worked_at).
+- "valid_at" is when the relationship became true, as YYYY, YYYY-MM or YYYY-MM-DD, only if the text
+  says so; otherwise null. Dates are never entities.
 
 Text: {text}"""
 
@@ -108,6 +121,60 @@ def _validate_extraction(result: dict) -> None:
         raise ValueError('LLM response is missing required key "relationships" (list)')
 
 
+def _normalize_extraction(result: dict) -> dict:
+    """
+    Turn the LLM's output into the pipeline's canonical form.
+
+    Accepts entities as plain strings or ``{"name", "type"}`` objects. Names
+    are trimmed and de-duplicated case-insensitively; types, relation types
+    and dates are normalised (see backend/normalize.py). Relationship
+    endpoints that are missing from the entity list are added to it, and
+    malformed relationships are dropped.
+
+    Returns:
+        ``{"entities": [name, ...], "entity_types": {name: type},
+        "relationships": [{"from", "to", "type", "valid_at"}, ...]}``
+    """
+    names: list[str] = []
+    types: dict[str, str] = {}
+    by_key: dict[str, str] = {}
+
+    def add(raw_name: object, raw_type: object = None) -> str | None:
+        name = normalize.clean_name(raw_name)
+        key = normalize.name_key(name)
+        if not key:
+            return None
+        if key not in by_key:
+            by_key[key] = name
+            names.append(name)
+            types[name] = normalize.normalize_entity_type(raw_type)
+        elif raw_type and types[by_key[key]] == normalize.DEFAULT_ENTITY_TYPE:
+            types[by_key[key]] = normalize.normalize_entity_type(raw_type)
+        return by_key[key]
+
+    for item in result["entities"]:
+        if isinstance(item, dict):
+            add(item.get("name"), item.get("type"))
+        else:
+            add(item)
+
+    relationships: list[dict] = []
+    for rel in result["relationships"]:
+        if not isinstance(rel, dict):
+            continue
+        source, target = add(rel.get("from")), add(rel.get("to"))
+        if not source or not target or source == target:
+            continue
+        relationships.append({
+            "from": source,
+            "to": target,
+            "type": normalize.normalize_relation(rel.get("type")),
+            "valid_at": normalize.normalize_valid_at(rel.get("valid_at")),
+        })
+
+    return {"entities": names, "entity_types": types, "relationships": relationships}
+
+
 def extract_entities(text: str) -> dict:
     """
     Call the NVIDIA NIM API to extract entities and relationships from *text*.
@@ -117,18 +184,21 @@ def extract_entities(text: str) -> dict:
 
     Returns:
         A dict with keys:
-            "entities"      – list of entity strings
-            "relationships" – list of dicts, each with "from", "to", "type"
+            "entities"      – list of entity name strings (de-duplicated)
+            "entity_types"  – {name: type}, type from normalize.ENTITY_TYPES
+            "relationships" – list of dicts with "from", "to", "type"
+                              (snake_case, synonyms folded) and "valid_at"
+                              (ISO timestamp or None)
 
     Raises:
         ValueError: If the LLM response cannot be parsed as valid JSON or
                     the expected keys are absent.
     """
     prompt = _EXTRACTION_PROMPT.format(text=text)
-    content = _call_llm(prompt, temperature=0.1, max_tokens=1024)
+    content = _call_llm(prompt, temperature=0.1, max_tokens=2048)
     result = _parse_llm_json(content)
     _validate_extraction(result)
-    return result
+    return _normalize_extraction(result)
 
 
 # ---------------------------------------------------------------------------
