@@ -17,6 +17,7 @@ Engram turns plain text into a structured knowledge graph. An LLM (NVIDIA NIM) e
 - **Temporal conflict detection** — exclusive facts (e.g. `lives_in`, `current_employer`) invalidate older edges instead of overwriting them
 - **Decay-aware retrieval** — Ebbinghaus decay (`R = e^(-t/S)`) weakens edges over time; frequently retrieved memories grow stronger
 - **Causal paths** — pure-Python multi-source Dijkstra finds the most relevant paths
+- **Time- and question-aware ranking** — a newer fact outranks the one it replaced (`lives_in Seattle (2024)` over `lived_in Boston (2021)`, by `valid_at`), and paths whose relations match the question come first ("Where does … live?" → `lives_in`)
 - **Insight synthesis** — LLM generates non-obvious insights from retrieved paths
 - **Recursive Language Model (RLM)** — answer questions over long context by letting an LLM write code and recurse on slices of the data
 
@@ -26,6 +27,7 @@ Engram turns plain text into a structured knowledge graph. An LLM (NVIDIA NIM) e
 Browser (frontend/)
     └── HTTP → FastAPI (backend/main.py)
             ├── ai.py                    NVIDIA NIM — extraction, embeddings, synthesis
+            ├── models.py                which NVIDIA models to use (overridable)
             ├── entity_resolution_v2.py  multi-candidate entity resolution
             ├── conflict_detection.py    temporal conflict detection
             ├── graph.py                 Dijkstra + Ebbinghaus decay
@@ -43,6 +45,7 @@ Engram/
 ├── backend/                     # FastAPI application (Python package)
 │   ├── main.py                  # App entry point & routes
 │   ├── ai.py                    # NVIDIA NIM client
+│   ├── models.py                # NVIDIA model names (overridable via .env)
 │   ├── entity_resolution_v2.py  # Entity resolution
 │   ├── conflict_detection.py    # Temporal conflict detection
 │   ├── graph.py                 # Decay + Dijkstra engine
@@ -56,8 +59,10 @@ Engram/
 ├── docs/
 │   ├── architecture.md          # Design & module reference
 │   └── rlm/                     # RLM query format & security notes
+├── .github/workflows/ci.yml     # CI: tests on Python 3.10/3.12/3.13 + lint
 ├── .env.example                 # Environment variable template
 ├── pyproject.toml               # Package metadata & tool config
+├── render.yaml                  # Render deployment blueprint
 ├── LICENSE
 └── README.md
 ```
@@ -89,26 +94,48 @@ cp .env.example .env
 ```
 
 ```env
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_KEY=your-anon-key
+SUPABASE_URL=https://your-project-ref.supabase.co
+SUPABASE_KEY=your-service-role-key
 NVIDIA_API_KEY=your-nim-api-key
 ```
 
+- **`SUPABASE_KEY` is the `service_role` key**: Supabase dashboard → Project Settings → API Keys → Legacy API Keys → `service_role` (click **Reveal**). The backend is the only thing that talks to Supabase, so it uses this key and row-level security stays **on**; the `anon` key can't write once RLS is enabled. Keep it only in `.env` (git ignores it) and in your host's secret settings — never in the frontend.
+- **`NVIDIA_API_KEY`** comes from [build.nvidia.com](https://build.nvidia.com).
+
+### Models
+
+[`backend/models.py`](backend/models.py) picks the NVIDIA models. NVIDIA retires models without notice (a retired one answers **410 Gone**), so they can be changed in `.env` without touching code:
+
+| Setting | Default | Used for |
+|---|---|---|
+| `ENGRAM_CHAT_MODEL` | `nvidia/nemotron-3.5-lightning-30b-a3b` | extraction, entity resolution, conflict detection, synthesis, RLM |
+| `ENGRAM_EMBEDDING_MODEL` | `nvidia/nemotron-3.5-embed-1b` | entity matching |
+| `ENGRAM_CHAT_THINKING` | `off` | Nemotron's "thinking" mode; on, it can use up the token budget and return empty answers |
+
+A replacement chat model must support forced tool calls. If you change the embedding model on a database that already has nodes, their stored embeddings won't match the new model's.
+
 ### Database
 
-Run [`backend/schema.sql`](backend/schema.sql) in the Supabase SQL editor.
+For a new Supabase project, run [`backend/schema.sql`](backend/schema.sql) once in the Supabase **SQL Editor**. It creates the `nodes` and `edges` tables; leave row-level security on.
 
-If you created the tables before the `reasoning` column was added, run:
+<details>
+<summary>Upgrading a database created by an older version</summary>
+
+Add the `reasoning` column, if the tables predate it:
 
 ```sql
 alter table public.nodes add column if not exists reasoning text;
 ```
 
-Earlier versions wrote decayed weights back into `edges.weight` on every retrieval, so weights shrank each time. Weights are always stored as `1.0`, so you can undo that with:
+Earlier versions wrote decayed weights back into `edges.weight` on every retrieval, so weights shrank each time. Weights are now always stored as `1.0`; undo the old damage with:
 
 ```sql
 update public.edges set weight = 1.0 where weight <> 1.0;
 ```
+
+</details>
+
+If Supabase is unreachable, the backend falls back to a local SQLite file (`backend/memorymesh.db`, created on first use and ignored by git).
 
 ### Run
 
@@ -126,12 +153,30 @@ Open `http://localhost:8000` while the API is running. It is plain HTML, CSS and
 
 - **Graph workspace** — the whole memory graph, always visible. Brightness shows memory strength, faded edges have decayed, dashed red edges are invalidated facts. Pan, zoom, search and filter by entity type.
 - **Store** — type text or drop a PDF, Word, `.txt` or `.md` file. New memories appear in the graph.
-- **Ask** — find causal paths (highlighted in the graph) or synthesize an insight.
-- **Deep** — Recursive Language Model query over a long document.
+- **Ask** — find causal paths (highlighted in the graph) or synthesize an insight. The percentage next to a path is its memory strength.
+- **Deep** — Recursive Language Model query over a long document (turned off on the Render deployment; see below).
 - **Review** — decide on entities that entity resolution flagged: merge, keep separate or delete.
 - **Node detail** — click a node for its strength, recalls, aliases, connections and forgetting curve.
 
-A hand-drawn, rotoscoped loader plays while the app connects. The status pill in the top bar shows whether the API is reachable; click it to change the address (default `http://localhost:8000`).
+A hand-drawn, rotoscoped loader plays while the app connects. The status pill in the top bar shows whether the API is reachable; click it to change the address (default `http://localhost:8000`) or enter an API key.
+
+## Deploy
+
+[`render.yaml`](render.yaml) deploys Engram to [Render](https://render.com) (free plan) straight from this repository:
+
+1. Sign in to Render with GitHub and allow it to access this repository.
+2. **New → Blueprint**, pick the repository and branch `main`.
+3. Render asks for `SUPABASE_URL`, `SUPABASE_KEY` (the service_role key) and `NVIDIA_API_KEY`; paste them from your `.env`.
+4. When the service is live, copy the generated `ENGRAM_API_KEY` from its **Environment** tab.
+5. Open `https://<your-service>.onrender.com`, click the status pill and paste that key.
+
+The blueprint is set up for a public server:
+
+- `ENGRAM_API_KEY` is **required**: the backend holds the service_role key, so without it anyone with the URL could read and change your memories. Without it, only the page, `/health` and the API docs (`/docs`) load; every data route answers 401.
+- `ENGRAM_RLM_ENABLED=0`: the Deep tab runs model-written code, so it is off on any server others can reach ([why](docs/rlm/security.md)).
+- Uvicorn trusts Render's proxy headers, so the UI works over HTTPS.
+
+Every push to `main` redeploys. Free instances sleep when idle; the first request after that takes about 30 seconds.
 
 ## API
 
@@ -139,7 +184,7 @@ A hand-drawn, rotoscoped loader plays while the app connects. The status pill in
 |----------|--------|-------------|
 | `/health` | GET | Liveness probe — returns `{"status": "ok"}` |
 | `/memory` | POST | Store text as graph nodes and edges |
-| `/memory/retrieve?query=` | GET | Top-5 paths for a query, ranked by how strongly every link is remembered |
+| `/memory/retrieve?query=` | GET | Top-5 paths for a query: paths whose relations match the question first, then by memory strength; replaced facts are marked `superseded` and ranked lower |
 | `/memory/synthesize?query=` | GET | LLM insight from retrieved paths (also returns the paths) |
 | `/memory/upload` | POST | Store a PDF or Word file (multipart `file`); long documents are split into chunks |
 | `/graph` | GET | Every node and edge with current decayed weights, for the UI (read-only) |
@@ -166,13 +211,17 @@ curl "http://localhost:8000/memory/synthesize?query=urbanization"
 
 ```bash
 pytest                    # unit tests (no API keys or network needed)
-pytest -m integration     # tests that call the real NVIDIA API (needs NVIDIA_API_KEY)
+pytest -m integration     # tests that call the real NVIDIA API (reads NVIDIA_API_KEY from .env)
 pytest --cov=backend      # with coverage (requires pytest-cov)
 ```
 
+Unit tests never touch Supabase or NVIDIA, and `pytest -m integration` uses a placeholder Supabase address, so no test writes to your database.
+
+> **Windows:** if Smart App Control is on, it blocks a compiled module of the `hypothesis` test library and pytest crashes as it finishes, hiding the summary. Run `pytest -p no:hypothesispytest`; no test uses hypothesis.
+
 [GitHub Actions](.github/workflows/ci.yml) runs the unit tests on Python 3.10, 3.12 and 3.13 and a lint check (`ruff check backend tests --select E7,E9,F`, plus a syntax check of the frontend JavaScript) on every pull request and every push to `main`.
 
-Integration scripts call the real NVIDIA API and use the local SQLite fallback:
+Integration scripts call the real NVIDIA API (a few small requests) and always use the local SQLite fallback, never Supabase:
 
 ```bash
 python -m tests.integration.run_entity_resolution
@@ -183,7 +232,8 @@ python -m tests.integration.run_conflict_detection
 
 - **Browser access** is limited to localhost and the API's own address; requests from other websites are refused. Add trusted origins with `ENGRAM_CORS_ORIGINS`.
 - **API key**: set `ENGRAM_API_KEY` to require an `X-API-Key` header on every API route except `/health`. Enter the key in the web UI's connection settings (the status pill).
-- **RLM deep query** runs LLM-written Python. It is isolated at the OS level — no secrets in its environment, resource limits and, on Linux, no network — but it is not a hardened sandbox. Read [docs/rlm/security.md](docs/rlm/security.md), and set `ENGRAM_RLM_ENABLED=0` on any server other people can reach.
+- **Supabase**: the backend uses the service_role key with row-level security on, so the public `anon` key can't change your data. Never ship the service_role key to a browser.
+- **RLM deep query** runs LLM-written Python. It is isolated at the OS level — no secrets in its environment, resource limits and, on Linux, no network — but it is not a hardened sandbox. On Windows only the environment, working-directory, time and output limits apply. Read [docs/rlm/security.md](docs/rlm/security.md), and set `ENGRAM_RLM_ENABLED=0` on any server other people can reach.
 
 All settings are listed in [`.env.example`](.env.example).
 
