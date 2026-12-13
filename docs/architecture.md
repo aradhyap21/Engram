@@ -93,9 +93,16 @@ backend/main.py ── FastAPI routes, CORS, error mapping
    one whose links are all strongly remembered, and shorter wins ties. Edges can be
    walked backwards (+0.25) so "what caused X?" works from X. `score = e^-cost` (0–1).
 5. **Reinforce.** Source nodes get `strength += 0.1` and `access_count += 1`.
+6. **Match the question.** The question's words (minus the entity names in it) are
+   stemmed and grouped into concepts (`graph._CONCEPT_WORDS`: residence, employment,
+   role, marriage, causation, discovery). A path with a relation that matches, e.g.
+   "Where does Sarah Chen live?" → `lives_in` / `lived_in`, is marked `relevant` and
+   ranked as if its cost were 1.0 lower. `score` stays pure memory strength. No model
+   call; a question with no relational words keeps the plain cost order.
 
 Each path is `{path: [nodes], edges: [{id, from_id, to_id, relationship,
-decayed_weight, direction, valid_at, invalid_at, superseded}], total_cost, score}`;
+decayed_weight, direction, valid_at, invalid_at, superseded}], total_cost, score,
+relevant}`;
 `direction` is `forward` or `backward`. `/memory/synthesize` sees the dates and the
 `superseded` flag, so it answers "now" questions from current facts.
 

@@ -289,6 +289,96 @@ def mark_superseded(edges: list[dict]) -> list[dict]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Question ↔ relation matching
+#
+# Retrieval starts from the entities in the question, so every fact about
+# "Sarah Chen" is reachable; the question's wording says which of them it is
+# about. "Where does Sarah Chen live?" is about lives_in, not job_title. Words
+# are reduced to rough stems and grouped into concepts so that "live",
+# "lives", "living", "home" and "resides" all match lives_in / lived_in.
+# Deterministic and free: no model call per query.
+# ---------------------------------------------------------------------------
+
+#: Words too common to mean anything on either side.
+_STOPWORDS = frozenset(
+    "a an the of in on at to for from by with and or is are was were be been being "
+    "do does did has have had what who whom whose which where when why how that this "
+    "these those it its there their they he she his her him them i me my you your "
+    "now currently current today still ever about into as".split()
+)
+
+#: Words that mean the same thing for retrieval, stemmed once at import. A
+#: question word and a relation word match if their stems are equal or share
+#: one of these concepts.
+_CONCEPT_WORDS: dict[str, str] = {
+    "residence": "live lives living lived home reside resides resident based move moved "
+                 "relocate relocated address hometown stay",
+    "employment": "work works working worked employ employer employed employee job company "
+                  "hire hired firm",
+    "role": "title role position job occupation profession career",
+    "marriage": "married marry spouse husband wife partner wed wedding",
+    "causation": "cause causes caused led lead leads result results why because effect "
+                 "consequence impact",
+    "discovery": "discover discovered found find invent invented create created develop developed",
+}
+
+#: Path cost subtracted, for ranking only, when a path's relations match the
+#: question: 1.0 is a factor of e, enough to lift a superseded (½-weight)
+#: relevant fact above a fully remembered unrelated one.
+RELEVANCE_BONUS = 1.0
+
+_WORD = re.compile(r"[a-z]+")
+
+
+def _stem(word: str) -> str:
+    """Rough suffix-stripping stem: lives/lived/living/live → liv."""
+    # Repeat until stable so discovered → discover → discov and discover → discov agree.
+    for _ in range(3):
+        for suffix in ("ations", "ation", "ingly", "ing", "edly", "ied", "ies", "ed", "es", "er", "s", "e", "y"):
+            if word.endswith(suffix) and len(word) - len(suffix) >= 3:
+                word = word[: -len(suffix)]
+                break
+        else:
+            break
+    return word
+
+
+def _stems(text: str) -> set[str]:
+    return {_stem(w) for w in _WORD.findall(str(text or "").lower()) if w not in _STOPWORDS}
+
+
+_CONCEPTS: dict[str, frozenset[str]] = {
+    name: frozenset(_stem(w) for w in words.split()) for name, words in _CONCEPT_WORDS.items()
+}
+
+
+def _concepts(stems: set[str]) -> set[str]:
+    return {name for name, members in _CONCEPTS.items() if stems & members}
+
+
+def question_profile(question: str, entity_names: list[str] | None = None) -> tuple[set[str], set[str]]:
+    """
+    Stems and concepts of *question*, minus the words of the entity names in
+    it ("Sarah Chen" says who, not what): ``(stems, concepts)``.
+    """
+    stems = _stems(question)
+    for name in entity_names or []:
+        if isinstance(name, dict):  # extraction may return {"name": ..., "type": ...}
+            name = name.get("name", "")
+        stems -= _stems(name)
+    return stems, _concepts(stems)
+
+
+def relation_matches(relationship: str, profile: tuple[set[str], set[str]]) -> bool:
+    """True if *relationship* (snake_case) is what the question profile asks about."""
+    q_stems, q_concepts = profile
+    if not q_stems:
+        return False
+    r_stems = _stems(str(relationship or "").replace("_", " "))
+    return bool(r_stems & q_stems) or bool(_concepts(r_stems) & q_concepts)
+
+
 def build_retrieval_adjacency(nodes: list[dict], edges: list[dict]) -> dict:
     """
     Adjacency list for retrieval, traversable in both directions.
@@ -433,6 +523,7 @@ def top_paths(
     k: int = 5,
     source_ids: list[str] | None = None,
     memory_module: object | None = None,
+    question: str = "",
 ) -> list[dict]:
     """
     Orchestration facade: filter → decay → build → Dijkstra → rank.
@@ -445,7 +536,9 @@ def top_paths(
     4. Start from *source_ids*, or from nodes whose name/alias matches
        *query_entities* when no ids are given.
     5. Strengthen the source nodes (recall reinforces memory).
-    6. Return the *k* cheapest multi-hop paths (``score`` = e^-cost, 0–1).
+    6. Return the *k* best multi-hop paths. Paths with a relation that matches
+       *question* (``relation_matches``) are marked ``relevant`` and ranked as if
+       RELEVANCE_BONUS cheaper; ``score`` = e^-cost (0–1) is memory strength only.
 
     Returns ``[]`` when there is no graph, no match, or no multi-hop path.
     """
@@ -486,5 +579,10 @@ def top_paths(
         if path_dict is not None:
             paths.append(path_dict)
 
-    paths.sort(key=lambda p: p["total_cost"])
+    # Rank: paths whose relations are what the question asks about come first
+    # (cost - RELEVANCE_BONUS); ``score`` stays the path's memory strength.
+    profile = question_profile(question, query_entities)
+    for p in paths:
+        p["relevant"] = any(relation_matches(e["relationship"], profile) for e in p["edges"])
+    paths.sort(key=lambda p: p["total_cost"] - (RELEVANCE_BONUS if p["relevant"] else 0.0))
     return paths[:k]

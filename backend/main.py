@@ -538,7 +538,7 @@ def _find_paths(query: str) -> list[dict]:
     if not nodes or not edges:
         return []
     sources = _find_sources(nodes, query_entities)
-    return graph.top_paths(nodes, edges, query_entities, source_ids=sources)
+    return graph.top_paths(nodes, edges, query_entities, source_ids=sources, question=query)
 
 
 # ---------------------------------------------------------------------------
