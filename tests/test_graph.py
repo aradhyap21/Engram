@@ -110,7 +110,7 @@ from backend.graph import (  # noqa: E402
 
 class TestApplyDecay:
     def test_decay_at_t0_equals_original_weight(self):
-        """Req 5.2: t=0 -> decayed_weight == original_weight."""
+        """t=0 -> decayed_weight == original_weight."""
         node = _node("n1", strength=1.0)
         edge = _edge("e1", "n1", "n2", weight=2.5, days_ago=0.0)
         result = apply_decay([edge], [node])
@@ -118,7 +118,7 @@ class TestApplyDecay:
         assert pytest.approx(result[0]["decayed_weight"], rel=1e-6) == 2.5
 
     def test_decay_at_half_life(self):
-        """Req 5.3: t = S*ln(2) -> decayed_weight ~ original_weight / 2."""
+        """t = S*ln(2) -> decayed_weight ~ original_weight / 2."""
         S = 3.0
         t = S * math.log(2)
         node = _node("n1", strength=S)
@@ -127,14 +127,14 @@ class TestApplyDecay:
         assert pytest.approx(result[0]["decayed_weight"], rel=1e-5) == 2.0
 
     def test_decay_strictly_less_for_positive_t(self):
-        """Req 5.4: decayed_weight < original_weight for t > 0."""
+        """decayed_weight < original_weight for t > 0."""
         node = _node("n1", strength=1.0)
         edge = _edge("e1", "n1", "n2", weight=1.0, days_ago=1.0)
         result = apply_decay([edge], [node])
         assert result[0]["decayed_weight"] < 1.0
 
     def test_strength_clamped_to_minimum(self):
-        """Req 5.5: strength=0 clamped to 0.001; no division-by-zero."""
+        """strength=0 clamped to 0.001; no division-by-zero."""
         node = _node("n1", strength=0.0)
         edge = _edge("e1", "n1", "n2", weight=2.0, days_ago=0.0)
         result = apply_decay([edge], [node])
@@ -220,7 +220,7 @@ class TestDijkstra:
         return adj
 
     def test_single_source_shortest_path(self):
-        """Req 4.2: Dijkstra finds minimum cost path in connected graph."""
+        """Dijkstra finds minimum cost path in connected graph."""
         adj = self._simple_graph()
         result = dijkstra(adj, ["a"])
         assert "c" in result
@@ -236,7 +236,7 @@ class TestDijkstra:
         assert path == ["a"]
 
     def test_unreachable_node_absent(self):
-        """Req 4.3: unreachable nodes are silently omitted."""
+        """unreachable nodes are silently omitted."""
         nodes = [_node("a"), _node("b"), _node("orphan")]
         decayed = [{"id": "e1", "from_id": "a", "to_id": "b", "decayed_weight": 1.0}]
         adj = build_adjacency(nodes, decayed)
@@ -244,7 +244,7 @@ class TestDijkstra:
         assert "orphan" not in result
 
     def test_multi_source_picks_minimum(self):
-        """Req 4.4: multi-source Dijkstra picks minimum cost."""
+        """multi-source Dijkstra picks minimum cost."""
         nodes = [_node("s1"), _node("s2"), _node("c")]
         decayed = [
             {"id": "e1", "from_id": "s1", "to_id": "c", "decayed_weight": 10.0},
@@ -257,7 +257,7 @@ class TestDijkstra:
         assert path[-1] == "c"
 
     def test_always_terminates_on_positive_weights(self):
-        """Req 4.5: algorithm terminates on positive weights."""
+        """algorithm terminates on positive weights."""
         import random
         rng = random.Random(42)
         node_ids = [str(i) for i in range(20)]

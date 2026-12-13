@@ -23,7 +23,7 @@ from pydantic import BaseModel
 from dotenv import load_dotenv
 
 # ---------------------------------------------------------------------------
-# Task 6.1 — Bootstrap: env loading and validation
+# Bootstrap: env loading and validation
 # ---------------------------------------------------------------------------
 
 load_dotenv()
@@ -364,7 +364,7 @@ def _insert_relationships(
 
 
 # ---------------------------------------------------------------------------
-# Task 6.1 — Health check
+# Health check
 # ---------------------------------------------------------------------------
 
 
@@ -375,7 +375,7 @@ def health_check():
 
 
 # ---------------------------------------------------------------------------
-# Task 6.2 — POST /memory  (store plain text as graph nodes + edges)
+# POST /memory  (store plain text as graph nodes + edges)
 # ---------------------------------------------------------------------------
 
 
@@ -408,8 +408,6 @@ def store_memory(request: MemoryRequest):
     """
     Accept plain text, extract entities and relationships via the LLM,
     upsert nodes and insert edges into Supabase, and return counts.
-
-    Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 7.3
     """
     if not request.text or not request.text.strip():
         return JSONResponse(
@@ -542,7 +540,7 @@ def _find_paths(query: str) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Task 6.3 — GET /memory/retrieve  (Dijkstra path retrieval)
+# GET /memory/retrieve  (Dijkstra path retrieval)
 # ---------------------------------------------------------------------------
 
 
@@ -551,13 +549,11 @@ def retrieve_memory(query: str = ""):
     """
     Extract query entities, load the full graph from Supabase, run
     Dijkstra, and return the top-5 causal paths sorted by total cost.
-
-    Requirements: 2.1–2.6, 7.3
     """
     try:
         paths = _find_paths(query)
 
-        # Step 4 — Return paths (empty list is a valid HTTP 200 response, Req 2.6)
+        # Step 4 — Return paths (an empty list is a valid HTTP 200 response)
         return {"query": query, "paths": paths}
 
     except ValueError as exc:
@@ -578,7 +574,7 @@ def retrieve_memory(query: str = ""):
 
 
 # ---------------------------------------------------------------------------
-# Task 6.4 — GET /memory/synthesize  (LLM insight over retrieved paths)
+# GET /memory/synthesize  (LLM insight over retrieved paths)
 # ---------------------------------------------------------------------------
 
 
@@ -587,17 +583,15 @@ def synthesize_memory(query: str = ""):
     """
     Run the full retrieval pipeline and pass the resulting paths to the
     LLM for synthesis into a concise, non-obvious insight.
-
-    Requirements: 3.1, 3.2, 3.3, 3.4, 7.3
     """
     try:
-        # Step 1 — Full retrieval pipeline (Req 3.1)
+        # Step 1 — Full retrieval pipeline
         paths = _find_paths(query)
 
-        # Step 2 — Synthesize insight (Req 3.2); called even if paths is empty (Req 3.4)
+        # Step 2 — Synthesize insight; called even if paths is empty
         insight = ai.synthesize_insight(paths, query)
 
-        # Step 3 — Return response (Req 3.3)
+        # Step 3 — Return response
         return {
             "query": query,
             "insight": insight,

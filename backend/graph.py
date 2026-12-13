@@ -32,8 +32,6 @@ def apply_decay(edges: list[dict], nodes: list[dict]) -> list[dict]:
         A new list of edge dicts (input is not mutated). Each dict in the
         returned list is a copy of the original edge dict with an additional
         'decayed_weight' key set to the computed decayed weight.
-
-    Satisfies Requirements: 5.1, 5.2, 5.3, 5.4, 5.5
     """
     # Build a lookup from node id → clamped strength (min 0.001)
     node_strength = {n["id"]: max(n["strength"], 0.001) for n in nodes}
@@ -80,8 +78,6 @@ def build_adjacency(nodes: list[dict], edges: list[dict]) -> dict:
 
         Every node in ``nodes`` is guaranteed to have an entry, even if it
         has no outgoing edges (its value will be an empty list).
-
-    Satisfies Requirements: 4.1, 2.3
     """
     # Seed every node with an empty neighbour list so isolated nodes are
     # always present in the result.
@@ -126,8 +122,6 @@ def dijkstra(adjacency: dict, source_ids: list[str]) -> dict:
         nearest source to ``node_id`` (inclusive on both ends).
 
         Unreachable nodes are silently omitted from the result.
-
-    Satisfies Requirements: 4.1, 4.2, 4.3, 4.4, 4.5
     """
     dist: dict = {}
     prev: dict = {}
