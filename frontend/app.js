@@ -158,9 +158,11 @@ function initTabs() {
 
 /* ───────────────────────── Graph ───────────────────────── */
 
+// Entity types from backend/normalize.py (plus older stored values).
 const TYPE_COLORS = {
-  event: '#22d3ee', concept: '#a78bfa', invention: '#f0abfc', person: '#93c5fd',
-  place: '#93c5fd', organization: '#fcd34d', entity: '#a78bfa',
+  person: '#93c5fd', organization: '#fcd34d', place: '#5eead4', event: '#22d3ee',
+  concept: '#a78bfa', technology: '#f0abfc', product: '#fdba74', work: '#bef264',
+  other: '#94a3b8', invention: '#f0abfc', entity: '#a78bfa',
 };
 const FALLBACK_COLORS = ['#5eead4', '#fda4af', '#c4b5fd', '#7dd3fc', '#fde68a', '#bef264'];
 const typeColor = (type) => {
@@ -497,7 +499,8 @@ function addRecent(title, meta) {
 
 async function storeText(text, label) {
   const r = await api('/memory', { method: 'POST', json: { text } });
-  addRecent(label || text, `+${r.nodes_stored} nodes · +${r.edges_stored} edges`);
+  const skipped = r.relationships_skipped ? ` · ${r.relationships_skipped} skipped` : '';
+  addRecent(label || text, `+${r.nodes_stored} nodes · +${r.edges_stored} edges${skipped}`);
   toast(`Stored ${plural(r.nodes_stored, 'node')} and ${plural(r.edges_stored, 'edge')}.`);
   await loadGraph({ focusIds: r.node_ids || [] });
 }
@@ -515,7 +518,8 @@ async function storeFile(file) {
       const form = new FormData();
       form.append('file', file);
       const r = await api('/memory/upload', { method: 'POST', form });
-      const failed = r.chunks_failed ? ` · ${r.chunks_failed} failed` : '';
+      const failed = (r.chunks_failed ? ` · ${r.chunks_failed} chunks failed` : '')
+        + (r.relationships_skipped ? ` · ${r.relationships_skipped} links skipped` : '');
       addRecent(file.name, `${plural(r.chunks, 'chunk')} · +${r.nodes_stored} nodes · +${r.edges_stored} edges${failed}`);
       toast(`Stored ${file.name}: ${plural(r.nodes_stored, 'node')} from ${plural(r.chunks, 'chunk')}.`);
       await loadGraph({ focusIds: r.node_ids || [] });

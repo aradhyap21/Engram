@@ -71,7 +71,12 @@ class TestExtractEntities:
 
         result = extract_entities("Alice knows Bob. Bob works at Company.")
 
-        assert result == response_data
+        assert result["entities"] == ["Alice", "Bob", "Company"]
+        assert result["relationships"] == [
+            {"from": "Alice", "to": "Bob", "type": "knows", "valid_at": None},
+            # "works_at" (present tense) is folded onto the exclusive relation
+            {"from": "Bob", "to": "Company", "type": "current_employer", "valid_at": None},
+        ]
         _mock_client.chat.completions.create.assert_called_once()
 
     def test_regex_fallback_when_llm_adds_prose(self):
@@ -224,3 +229,57 @@ class TestSynthesizeInsight:
         prompt = call_args[1]["messages"][0]["content"]
         assert "test query" in prompt
         assert "memory paths" in prompt.lower()
+
+
+class TestExtractionNormalisation:
+    """extract_entities turns free-form LLM output into the canonical shape."""
+
+    def _extract(self, payload: dict) -> dict:
+        _mock_client.chat.completions.create.return_value = _make_completion_response(json.dumps(payload))
+        return extract_entities("some text")
+
+    def test_typed_entities_and_type_normalisation(self):
+        r = self._extract({
+            "entities": [
+                {"name": "Ada Lovelace", "type": "Person"},
+                {"name": "London", "type": "city"},
+                {"name": "Analytical Engine", "type": "invention"},
+                {"name": "Thing", "type": "spaceship"},
+            ],
+            "relationships": [],
+        })
+        assert r["entity_types"] == {
+            "Ada Lovelace": "person", "London": "place", "Analytical Engine": "technology", "Thing": "other",
+        }
+
+    def test_names_are_deduplicated_case_insensitively(self):
+        r = self._extract({"entities": ["Sarah Chen", "sarah chen", " Sarah  Chen "], "relationships": []})
+        assert r["entities"] == ["Sarah Chen"]
+
+    def test_relationship_endpoints_missing_from_entities_are_added(self):
+        r = self._extract({
+            "entities": ["Sarah Chen"],
+            "relationships": [{"from": "sarah chen", "to": "Seattle", "type": "Lives In", "valid_at": "2024-03"}],
+        })
+        assert r["entities"] == ["Sarah Chen", "Seattle"]
+        assert r["relationships"] == [{
+            "from": "Sarah Chen", "to": "Seattle", "type": "lives_in",
+            "valid_at": "2024-03-01T00:00:00+00:00",
+        }]
+
+    def test_malformed_relationships_are_dropped(self):
+        r = self._extract({
+            "entities": ["A", "B"],
+            "relationships": [
+                "not a dict",
+                {"from": "A"},
+                {"from": "A", "to": "a", "type": "is"},  # self-loop
+                {"from": "A", "to": "B", "type": "resides in", "valid_at": "sometime"},
+            ],
+        })
+        assert r["relationships"] == [{"from": "A", "to": "B", "type": "lives_in", "valid_at": None}]
+
+    def test_prompt_asks_for_types_and_dates(self):
+        self._extract({"entities": [], "relationships": []})
+        prompt = _mock_client.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+        assert '"type"' in prompt and "valid_at" in prompt and "person" in prompt

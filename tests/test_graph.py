@@ -17,9 +17,9 @@ from unittest.mock import MagicMock
 import pytest
 
 # ---------------------------------------------------------------------------
-# Mock memory at sys.modules level so that top_paths() can do:
-#   import memory
-# without hitting Supabase connection code at import time.
+# top_paths imports backend.memory when no memory_module is given. The
+# autouse fixture _no_real_memory (below) swaps in this mock for each test
+# only, so other test files still get the real module.
 # ---------------------------------------------------------------------------
 
 def _make_memory_mock():
@@ -28,11 +28,6 @@ def _make_memory_mock():
     m.update_node_strength = MagicMock(return_value=None)
     m.update_edge_weight = MagicMock(return_value=None)
     return m
-
-_MEMORY_MOCK = _make_memory_mock()
-
-if "backend.memory" not in sys.modules:
-    sys.modules["backend.memory"] = _MEMORY_MOCK
 
 
 # ---------------------------------------------------------------------------
@@ -285,13 +280,8 @@ class TestTopPaths:
     """
     Tests for the top_paths orchestration function.
 
-    The module-level _MEMORY_MOCK in sys.modules["memory"] provides a
-    safe no-op mock so the simpler tests (that don't inspect side-effect
-    calls) still pass without touching Supabase.
-
-    The two side-effect tests (strength increment + edge weight persist)
-    swap in their own fresh mock via patch.dict so call_args_list is
-    pristine and reliable.
+    The autouse _no_real_memory fixture gives every test a fresh no-op
+    memory mock; the side-effect tests pass their own via memory_module.
     """
 
     def _make_graph(self):
