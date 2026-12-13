@@ -8,12 +8,15 @@
 /* ───────────────────────── Config & helpers ───────────────────────── */
 
 const STORAGE_KEY = 'engram.apiBase';
+const KEY_STORAGE_KEY = 'engram.apiKey';
 const HEALTH_INTERVAL_MS = 15000;
 const DAY_MS = 86400000;
 
+// Served by the API itself (the default), the UI talks to its own origin.
 let apiBase = (localStorage.getItem(STORAGE_KEY) ||
-  (location.protocol.startsWith('http') && location.port === '8000' ? location.origin : 'http://localhost:8000')
+  (location.protocol.startsWith('http') ? location.origin : 'http://localhost:8000')
 ).replace(/\/+$/, '');
+let apiKey = localStorage.getItem(KEY_STORAGE_KEY) || '';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -26,7 +29,11 @@ const plural = (n, one, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 class ApiError extends Error {
-  constructor(message, network = false) { super(message); this.network = network; }
+  constructor(message, network = false, status = 0) { super(message); this.network = network; this.status = status; }
+}
+
+function authHeaders(extra = {}) {
+  return apiKey ? { ...extra, 'X-API-Key': apiKey } : extra;
 }
 
 async function api(path, { method = 'GET', json, form } = {}) {
@@ -34,7 +41,7 @@ async function api(path, { method = 'GET', json, form } = {}) {
   try {
     res = await fetch(apiBase + path, {
       method,
-      headers: json ? { 'Content-Type': 'application/json' } : undefined,
+      headers: authHeaders(json ? { 'Content-Type': 'application/json' } : {}),
       body: json ? JSON.stringify(json) : form,
     });
   } catch {
@@ -46,7 +53,11 @@ async function api(path, { method = 'GET', json, form } = {}) {
     let msg = data?.error || `Request failed (${res.status}).`;
     if (Array.isArray(data?.detail)) msg = data.detail.map((d) => d.msg).join('; ');
     else if (typeof data?.detail === 'string') msg = data.detail;
-    throw new ApiError(msg);
+    if (res.status === 401) {
+      msg = 'This server needs an API key. Add it in the connection settings.';
+      setTimeout(() => $('#api-pill').click(), 300);
+    }
+    throw new ApiError(msg, false, res.status);
   }
   return data;
 }
@@ -94,11 +105,19 @@ async function checkHealth() {
 function initSettings() {
   const dialog = $('#settings');
   const input = $('#api-base');
-  $('#api-pill').addEventListener('click', () => { input.value = apiBase; dialog.showModal(); });
+  const keyInput = $('#api-key');
+  $('#api-pill').addEventListener('click', () => {
+    if (dialog.open) return;
+    input.value = apiBase;
+    keyInput.value = apiKey;
+    dialog.showModal();
+  });
   $('#settings-cancel').addEventListener('click', () => dialog.close());
   $('#settings-form').addEventListener('submit', async () => {
     apiBase = input.value.trim().replace(/\/+$/, '');
+    apiKey = keyInput.value.trim();
     localStorage.setItem(STORAGE_KEY, apiBase);
+    if (apiKey) localStorage.setItem(KEY_STORAGE_KEY, apiKey); else localStorage.removeItem(KEY_STORAGE_KEY);
     toast(`Connecting to ${apiBase}…`);
     if (await checkHealth()) { await loadGraph(); loadReview(); }
     else showOverlay('offline');
@@ -235,7 +254,7 @@ function showOverlay(kind, message) {
     o.innerHTML = `<h3>nothing remembered yet</h3><p>Store some text or a document on the left and it will appear here.</p>`;
   } else if (kind === 'offline') {
     o.innerHTML = `<h3>can't reach your memory</h3>
-      <p>No API at <code>${esc(apiBase)}</code>. Start it with <code>uvicorn backend.main:app --port 8000</code>.</p>
+      <p>No API at <code>${esc(apiBase)}</code>. Start it with <code>uvicorn backend.main:app --port 8000</code> and open <code>http://localhost:8000</code>.</p>
       <div class="row"><button class="btn primary" id="ov-retry">Retry</button><button class="btn ghost" id="ov-settings">Change address</button></div>`;
     $('#ov-retry').onclick = async () => { if (await checkHealth()) { await loadGraph(); loadReview(); } else toast('Still offline.', 'error'); };
     $('#ov-settings').onclick = () => $('#api-pill').click();
@@ -348,9 +367,14 @@ function highlightPaths(paths) {
   for (const p of paths) {
     const ids = (p.path || []).map((n) => n.id);
     ids.forEach((id) => nodeIds.add(id));
-    for (let i = 0; i < ids.length - 1; i++) {
-      edges.merge(cy.edges().filter((e) => e.data('source') === ids[i] && e.data('target') === ids[i + 1]));
-    }
+    (p.edges || []).forEach((e, i) => {
+      const byId = e.id ? cy.getElementById(e.id) : cy.collection();
+      if (byId.length) { edges.merge(byId); return; }
+      // Older API responses carry no edge ids: match the hop either way round.
+      const [a, b] = [ids[i], ids[i + 1]];
+      edges.merge(cy.edges().filter((x) =>
+        (x.data('source') === a && x.data('target') === b) || (x.data('source') === b && x.data('target') === a)));
+    });
   }
   const nodes = cy.nodes().filter((n) => nodeIds.has(n.id()));
   if (!nodes.length) return;
@@ -535,9 +559,16 @@ function initStore() {
 
 function pathListHtml(paths) {
   return `<ol class="paths">${paths.map((p, i) => {
-    const chain = (p.path || []).map((n, j) =>
-      `${j ? ` <span class="rel">${esc(p.edges?.[j - 1]?.relationship || 'related')}</span> ` : ''}${esc(n.content)}`).join('');
-    return `<li class="path-item" data-i="${i}" tabindex="0"><span class="rank">${i + 1}</span><span>${chain}</span><span class="cost">${(Number(p.total_cost) || 0).toFixed(2)}</span></li>`;
+    const chain = (p.path || []).map((n, j) => {
+      if (!j) return esc(n.content);
+      const e = p.edges?.[j - 1] || {};
+      const rel = esc(e.relationship || 'related');
+      const label = e.direction === 'backward' ? `← ${rel}` : rel;
+      const title = e.direction === 'backward' ? ' title="Followed backwards: the link points the other way"' : '';
+      return ` <span class="rel"${title}>${label}</span> ${esc(n.content)}`;
+    }).join('');
+    const score = Number.isFinite(p.score) ? p.score : Math.exp(-(Number(p.total_cost) || 0));
+    return `<li class="path-item" data-i="${i}" tabindex="0"><span class="rank">${i + 1}</span><span>${chain}</span><span class="cost" title="Path strength: how well every link in it is remembered">${Math.round(score * 100)}%</span></li>`;
   }).join('')}</ol>`;
 }
 

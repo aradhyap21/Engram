@@ -12,11 +12,15 @@ conflict-detection code.
 """
 
 import json
+import os
 import re
-import sys
-import time
+import shutil
+import signal
 import subprocess
+import sys
+import tempfile
 import threading
+import time
 from pydantic import BaseModel
 from backend.ai import client
 
@@ -115,6 +119,102 @@ del _blocked
 
 # ── User code follows ──────────────────────────────────────────────────
 '''
+
+
+# ---------------------------------------------------------------------------
+# OS-level sandbox hardening
+#
+# The Python-level restrictions in _SANDBOX_BOOTSTRAP can be bypassed (e.g.
+# via object.__subclasses__()), so the real protection comes from the OS:
+#   * a minimal environment, so no API keys or secrets reach the child;
+#   * an empty temporary working directory and `python -I` (isolated mode);
+#   * POSIX resource limits on CPU, memory, file writes, open files and
+#     process creation, applied by the child before any untrusted code runs;
+#   * on Linux, a private network namespace (`unshare -rn`) when the kernel
+#     allows unprivileged user namespaces, so the code has no network at all;
+#   * its own process group, killed as a whole when the run ends.
+# See docs/rlm/security.md for what this does and does not cover.
+# ---------------------------------------------------------------------------
+
+SANDBOX_MEMORY_BYTES = 512 * 1024 * 1024
+SANDBOX_MAX_OPEN_FILES = 32
+SANDBOX_MAX_OUTPUT_CHARS = 100_000
+
+_IS_POSIX = os.name == "posix"
+_netns_prefix: list[str] | None = None
+
+
+def _sandbox_env() -> dict[str, str]:
+    """The only environment variables the sandboxed process receives."""
+    env = {
+        "PATH": os.defpath,
+        "LANG": "C.UTF-8",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if os.name == "nt":  # Python on Windows needs SYSTEMROOT to start
+        env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", r"C:\Windows")
+    return env
+
+
+def network_isolation_prefix() -> list[str]:
+    """
+    Command prefix that runs the sandbox without network access, or [] when
+    unavailable. Uses `unshare -rn` on Linux; probed once and cached.
+    Set ENGRAM_RLM_NETNS=off to disable.
+    """
+    global _netns_prefix
+    if _netns_prefix is None:
+        _netns_prefix = []
+        unshare = shutil.which("unshare")
+        if sys.platform.startswith("linux") and unshare and os.environ.get("ENGRAM_RLM_NETNS", "auto") != "off":
+            try:
+                probe = subprocess.run(
+                    [unshare, "-rn", "true"], capture_output=True, timeout=5, env=_sandbox_env()
+                )
+                if probe.returncode == 0:
+                    _netns_prefix = [unshare, "-rn", "--"]
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return _netns_prefix
+
+
+def _resource_limits_header(cpu_seconds: int) -> str:
+    """Code the child runs first: hard POSIX limits it can never raise again."""
+    return f'''\
+import sys as _s0
+if _s0.platform != "win32":
+    try:
+        import resource as _r
+        def _cap(lim, val):
+            try:
+                _soft, _hard = _r.getrlimit(lim)
+                _v = val if _hard == _r.RLIM_INFINITY else min(val, _hard)
+                _r.setrlimit(lim, (_v, _v))
+            except (ValueError, OSError):
+                pass
+        _cap(_r.RLIMIT_CPU, {max(1, int(cpu_seconds))})
+        _cap(_r.RLIMIT_AS, {SANDBOX_MEMORY_BYTES})
+        _cap(_r.RLIMIT_FSIZE, 0)
+        _cap(_r.RLIMIT_NOFILE, {SANDBOX_MAX_OPEN_FILES})
+        if hasattr(_r, "RLIMIT_NPROC"):
+            _cap(_r.RLIMIT_NPROC, 0)
+        del _r, _cap
+    except ImportError:
+        pass
+del _s0
+'''
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill the sandbox process and anything it started."""
+    try:
+        if _IS_POSIX:
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (OSError, ProcessLookupError):
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -231,14 +331,19 @@ class RLMEngine:
         Appends a ``[Capped: ...]`` marker if the wall-clock or other cap
         fires before the subprocess exits naturally.
         """
-        full_script = _SANDBOX_BOOTSTRAP + code
+        cpu_seconds = int(self.config.max_wall_clock_seconds) + 1
+        full_script = _resource_limits_header(cpu_seconds) + _SANDBOX_BOOTSTRAP + code
+        workdir = tempfile.TemporaryDirectory(prefix="engram-rlm-")
 
         proc = subprocess.Popen(
-            [sys.executable, "-c", full_script],
+            [*network_isolation_prefix(), sys.executable, "-I", "-c", full_script],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            env=_sandbox_env(),
+            cwd=workdir.name,
+            start_new_session=_IS_POSIX,
         )
 
         # Write context via stdin in a daemon thread (avoids pipe dead-lock
@@ -254,15 +359,13 @@ class RLMEngine:
         feeder.start()
 
         output_parts: list[str] = []
+        output_size = 0
         deadline = self.start_time + self.config.max_wall_clock_seconds
 
         while True:
             remaining = deadline - time.time()
             if remaining <= 0 or self._check_caps():
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                _kill_tree(proc)
                 self.stats.capped = True
                 output_parts.append("[Capped: Safety limits exceeded]\n")
                 break
@@ -274,7 +377,8 @@ class RLMEngine:
 
             def _readline():
                 try:
-                    line_box[0] = proc.stdout.readline()
+                    # Bounded read: one enormous line can't exhaust memory.
+                    line_box[0] = proc.stdout.readline(SANDBOX_MAX_OUTPUT_CHARS + 1)
                 except Exception:
                     line_box[0] = ""
                 read_done.set()
@@ -310,17 +414,22 @@ class RLMEngine:
             except (json.JSONDecodeError, KeyError, TypeError):
                 pass
 
+            room = SANDBOX_MAX_OUTPUT_CHARS - output_size
+            if len(line) > room:
+                _kill_tree(proc)
+                output_parts.append(line[:room])
+                output_parts.append(f"\n[Output truncated after {SANDBOX_MAX_OUTPUT_CHARS:,} characters]\n")
+                break
             output_parts.append(line)
+            output_size += len(line)
 
-        # Ensure the subprocess is fully reaped
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        # Ensure the subprocess (and anything it started) is fully reaped
+        _kill_tree(proc)
         try:
             proc.wait(timeout=5)
         except Exception:
             pass
+        workdir.cleanup()
 
         return "".join(output_parts)
 

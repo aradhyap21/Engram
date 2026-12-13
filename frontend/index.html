@@ -162,9 +162,11 @@
   <dialog id="settings">
     <form method="dialog" class="dialog-body" id="settings-form">
       <h2>API connection</h2>
-      <p class="muted small">Start the backend with <code>uvicorn backend.main:app --port 8000</code>, then point the app at it.</p>
+      <p class="muted small">Start the backend with <code>uvicorn backend.main:app --port 8000</code> and open <code>http://localhost:8000</code>, or point this page at another address.</p>
       <label class="label" for="api-base">API base URL</label>
       <input id="api-base" type="url" placeholder="http://localhost:8000" required>
+      <label class="label" for="api-key">API key <span class="muted">(only if the server sets ENGRAM_API_KEY)</span></label>
+      <input id="api-key" type="password" autocomplete="off" placeholder="Leave empty for none">
       <div class="row end">
         <button type="button" class="btn ghost" id="settings-cancel">Cancel</button>
         <button type="submit" class="btn primary">Save &amp; reconnect</button>
