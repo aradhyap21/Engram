@@ -106,17 +106,25 @@ If you created the tables before the `reasoning` column was added, run:
 alter table public.nodes add column if not exists reasoning text;
 ```
 
+Earlier versions wrote decayed weights back into `edges.weight` on every retrieval, so weights shrank each time. Weights are always stored as `1.0`, so you can undo that with:
+
+```sql
+update public.edges set weight = 1.0 where weight <> 1.0;
+```
+
 ### Run
 
 ```bash
-uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
+uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Then open `frontend/index.html` in a browser. Interactive API docs are available at `http://localhost:8000/docs`.
+Then open **http://localhost:8000** — the API serves the web UI itself. Interactive API docs are at `http://localhost:8000/docs`.
+
+Use `--host 0.0.0.0` only if other machines need access, and then set `ENGRAM_API_KEY` (see [Security](#security)).
 
 ### Web UI
 
-Open `frontend/index.html` in a browser while the API is running. It is plain HTML, CSS and JavaScript with no build step; the graph is drawn with a bundled copy of [Cytoscape.js](https://js.cytoscape.org) (`frontend/vendor/`).
+Open `http://localhost:8000` while the API is running. It is plain HTML, CSS and JavaScript with no build step; the graph is drawn with a bundled copy of [Cytoscape.js](https://js.cytoscape.org) (`frontend/vendor/`).
 
 - **Graph workspace** — the whole memory graph, always visible. Brightness shows memory strength, faded edges have decayed, dashed red edges are invalidated facts. Pan, zoom, search and filter by entity type.
 - **Store** — type text or drop a PDF, Word, `.txt` or `.md` file. New memories appear in the graph.
@@ -133,7 +141,7 @@ A hand-drawn, rotoscoped loader plays while the app connects. The status pill in
 |----------|--------|-------------|
 | `/health` | GET | Liveness probe — returns `{"status": "ok"}` |
 | `/memory` | POST | Store text as graph nodes and edges |
-| `/memory/retrieve?query=` | GET | Top-5 causal paths for a query |
+| `/memory/retrieve?query=` | GET | Top-5 paths for a query, ranked by how strongly every link is remembered |
 | `/memory/synthesize?query=` | GET | LLM insight from retrieved paths (also returns the paths) |
 | `/memory/upload` | POST | Store a PDF or Word file (multipart `file`); long documents are split into chunks |
 | `/graph` | GET | Every node and edge with current decayed weights, for the UI (read-only) |
@@ -172,7 +180,11 @@ python -m tests.integration.run_conflict_detection
 
 ## Security
 
-The RLM endpoint executes LLM-generated Python in a subprocess. The sandbox is defense-in-depth only and is **not** safe for untrusted input in production — see [docs/rlm/security.md](docs/rlm/security.md).
+- **Browser access** is limited to localhost and the API's own address; requests from other websites are refused. Add trusted origins with `ENGRAM_CORS_ORIGINS`.
+- **API key**: set `ENGRAM_API_KEY` to require an `X-API-Key` header on every API route except `/health`. Enter the key in the web UI's connection settings (the status pill).
+- **RLM deep query** runs LLM-written Python. It is isolated at the OS level — no secrets in its environment, resource limits and, on Linux, no network — but it is not a hardened sandbox. Read [docs/rlm/security.md](docs/rlm/security.md), and set `ENGRAM_RLM_ENABLED=0` on any server other people can reach.
+
+All settings are listed in [`.env.example`](.env.example).
 
 ## License
 

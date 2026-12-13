@@ -8,14 +8,17 @@ Run from the repository root:
     uvicorn backend.main:app --reload
 """
 
+import hmac
 import os
 import re
+from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
@@ -77,11 +80,68 @@ if not _NVIDIA_API_KEY:
 
 app = FastAPI(title="Engram", version="1.0.0")
 
+# ---------------------------------------------------------------------------
+# Access control
+#
+#   ENGRAM_API_KEY       If set, every API route except /health requires the
+#                        header "X-API-Key: <key>" (or "Authorization: Bearer").
+#   ENGRAM_CORS_ORIGINS  Comma-separated extra origins allowed to call the API
+#                        from a browser. localhost / 127.0.0.1 on any port are
+#                        always allowed; add "null" to allow file:// pages.
+#
+# Requests that carry an Origin header from any other site are refused, so a
+# web page you happen to visit cannot use your local Engram (including the
+# RLM endpoint) through your browser.
+# ---------------------------------------------------------------------------
+
+_LOCAL_ORIGIN = re.compile(r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$")
+_PROTECTED_PREFIXES = ("/memory", "/graph", "/review", "/rlm")
+
+
+def _extra_origins() -> list[str]:
+    return [o.strip().rstrip("/") for o in os.getenv("ENGRAM_CORS_ORIGINS", "").split(",") if o.strip()]
+
+
+def _origin_allowed(origin: str, request) -> bool:
+    if origin in _extra_origins() or _LOCAL_ORIGIN.match(origin):
+        return True
+    # Same-origin requests (the UI served by this API at its public address).
+    return origin == f"{request.url.scheme}://{request.headers.get('host', '')}"
+
+
+def _api_key_ok(request) -> bool:
+    expected = os.getenv("ENGRAM_API_KEY", "")
+    if not expected:
+        return True
+    provided = request.headers.get("x-api-key", "")
+    auth = request.headers.get("authorization", "")
+    if not provided and auth.lower().startswith("bearer "):
+        provided = auth[7:]
+    return hmac.compare_digest(provided.encode(), expected.encode())
+
+
+@app.middleware("http")
+async def access_control(request, call_next):
+    if request.method == "OPTIONS":  # CORS preflight: handled by CORSMiddleware
+        return await call_next(request)
+    origin = request.headers.get("origin")
+    if origin and not _origin_allowed(origin, request):
+        return JSONResponse(status_code=403, content={"error": f"Origin '{origin}' is not allowed."})
+    if request.url.path.startswith(_PROTECTED_PREFIXES) and not _api_key_ok(request):
+        return JSONResponse(
+            status_code=401,
+            content={"error": "Missing or invalid API key. Send it in the X-API-Key header."},
+        )
+    return await call_next(request)
+
+
+# Added after the access-control middleware so it runs first (outermost).
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_extra_origins(),
+    allow_origin_regex=_LOCAL_ORIGIN.pattern,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-API-Key", "Authorization"],
 )
 
 app.include_router(rlm_router, prefix="/rlm")
@@ -398,6 +458,46 @@ async def upload_memory(file: UploadFile = File(...)):
 
 
 # ---------------------------------------------------------------------------
+# Retrieval helpers
+# ---------------------------------------------------------------------------
+
+#: Minimum cosine similarity for the embedding fallback in _find_sources.
+SEMANTIC_MATCH_THRESHOLD = 0.80
+
+
+def _find_sources(nodes: list[dict], query_entities: list[str]) -> list[str]:
+    """
+    Node ids to start retrieval from: name/alias matches first; when there
+    are none, the closest nodes by embedding similarity to each entity.
+    """
+    ids = graph.match_source_nodes(nodes, query_entities)
+    if ids:
+        return ids
+    for entity in query_entities:
+        try:
+            embedding = ai.extract_embedding(entity)
+        except Exception:
+            continue  # embeddings are a best-effort fallback
+        for candidate in memory.get_similar_candidates(embedding, threshold=SEMANTIC_MATCH_THRESHOLD, k=3):
+            if candidate["id"] not in ids:
+                ids.append(candidate["id"])
+    return ids
+
+
+def _find_paths(query: str) -> list[dict]:
+    """Extract the query's entities, find where they are in the graph and rank paths from there."""
+    if not query.strip():
+        return []
+    query_entities: list[str] = ai.extract_entities(query).get("entities", [])
+    nodes = memory.get_all_nodes()
+    edges = memory.get_all_edges()
+    if not nodes or not edges:
+        return []
+    sources = _find_sources(nodes, query_entities)
+    return graph.top_paths(nodes, edges, query_entities, source_ids=sources)
+
+
+# ---------------------------------------------------------------------------
 # Task 6.3 — GET /memory/retrieve  (Dijkstra path retrieval)
 # ---------------------------------------------------------------------------
 
@@ -411,16 +511,7 @@ def retrieve_memory(query: str = ""):
     Requirements: 2.1–2.6, 7.3
     """
     try:
-        # Step 1 — Extract query entities (Req 2.1)
-        extraction = ai.extract_entities(query) if query.strip() else {"entities": [], "relationships": []}
-        query_entities: list[str] = extraction.get("entities", [])
-
-        # Step 2 — Load the full graph from Supabase (Req 2.2, 2.3)
-        nodes = memory.get_all_nodes()
-        edges = memory.get_all_edges()
-
-        # Step 3 — Run Dijkstra via the graph facade (Req 2.3, 2.4, 2.5)
-        paths = graph.top_paths(nodes, edges, query_entities)
+        paths = _find_paths(query)
 
         # Step 4 — Return paths (empty list is a valid HTTP 200 response, Req 2.6)
         return {"query": query, "paths": paths}
@@ -457,13 +548,7 @@ def synthesize_memory(query: str = ""):
     """
     try:
         # Step 1 — Full retrieval pipeline (Req 3.1)
-        extraction = ai.extract_entities(query) if query.strip() else {"entities": [], "relationships": []}
-        query_entities: list[str] = extraction.get("entities", [])
-
-        nodes = memory.get_all_nodes()
-        edges = memory.get_all_edges()
-
-        paths = graph.top_paths(nodes, edges, query_entities)
+        paths = _find_paths(query)
 
         # Step 2 — Synthesize insight (Req 3.2); called even if paths is empty (Req 3.4)
         insight = ai.synthesize_insight(paths, query)
@@ -623,3 +708,13 @@ def decide_review(node_id: str, decision: ReviewDecision):
     except Exception as exc:
         return JSONResponse(status_code=500, content={"error": f"Unexpected error: {exc}"})
     return {"status": "ok", "action": decision.action, "node_id": node_id}
+
+
+# ---------------------------------------------------------------------------
+# Web UI — served at "/" so the browser and API share one origin.
+# Mounted last so every API route above takes precedence.
+# ---------------------------------------------------------------------------
+
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+if FRONTEND_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
