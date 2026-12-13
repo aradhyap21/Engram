@@ -12,7 +12,7 @@ import math
 import sys
 import types
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 

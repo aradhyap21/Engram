@@ -10,8 +10,7 @@ Tests cover:
 
 import json
 import os
-import sys
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -22,23 +21,20 @@ os.environ.setdefault("NVIDIA_API_KEY", "test-key")
 _mock_client = MagicMock()
 
 # ---------------------------------------------------------------------------
-# Patch openai.OpenAI and dotenv at import time
+# backend.ai keeps one module-level NIM client; the fixture below swaps it
+# for _mock_client so no request leaves the test.
 # ---------------------------------------------------------------------------
 
-with patch.dict(
-    sys.modules,
-    {
-        "openai": MagicMock(),
-        "dotenv": MagicMock(),
-    },
-):
-    from backend.ai import extract_entities, synthesize_insight  # noqa: E402
+import backend.ai as ai_module  # noqa: E402
+from backend.ai import extract_entities, synthesize_insight  # noqa: E402
 
-# Configure the mock client to be returned by OpenAI()
-from openai import OpenAI as _OpenAI
 
-# Get the actual mock client we created
-_mock_client.chat.completions.create.return_value = None
+@pytest.fixture(autouse=True)
+def _mock_nim_client(monkeypatch):
+    """Route every LLM call in backend.ai through _mock_client."""
+    monkeypatch.setattr(ai_module, "client", _mock_client)
+    _reset_openai_mock()
+    yield
 
 
 def _reset_openai_mock():

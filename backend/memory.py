@@ -485,7 +485,7 @@ def get_similar_candidates(mention_embedding: list[float], threshold: float = 0.
         if isinstance(emb_str, str):
             try:
                 emb = json.loads(emb_str)
-            except:
+            except (json.JSONDecodeError, TypeError):
                 continue
         else:
             emb = emb_str
@@ -515,7 +515,7 @@ def _local_update_node_aliases(node_id: str, new_aliases: list[str]) -> None:
     if row[0]:
         try:
             current_aliases = json.loads(row[0])
-        except:
+        except (json.JSONDecodeError, TypeError):
             pass
             
     # merge and deduplicate
@@ -595,7 +595,7 @@ def insert_resolved_node(content: str, entity_type: str, **kwargs) -> dict:
         }
         response = supabase.table("nodes").insert(insert_data).execute()
         if not response.data:
-            raise RuntimeError(f"Insert returned no data.")
+            raise RuntimeError("Insert returned no data.")
         return response.data[0]
     except Exception as exc:
         if _is_network_error(exc):

@@ -8,8 +8,6 @@ Tests cover:
   - /memory/synthesize GET endpoint
 """
 
-import json
-import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -25,19 +23,28 @@ mock_ai = MagicMock()
 mock_graph = MagicMock()
 mock_entity_resolution = MagicMock()
 
-sys.modules["backend.memory"] = mock_memory
-sys.modules["backend.ai"] = mock_ai
-sys.modules["backend.graph"] = mock_graph
-sys.modules["backend.upload"] = MagicMock()
-sys.modules["backend.entity_resolution_v2"] = mock_entity_resolution
-
 # Load main.py with env vars set so startup validation passes
 with patch.dict("os.environ", {
     "SUPABASE_URL": "http://test.supabase.co",
     "SUPABASE_KEY": "test-key",
     "NVIDIA_API_KEY": "test-nvidia-key",
 }):
+    import backend.main as main  # noqa: E402
     from backend.main import app  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _use_mocks(monkeypatch):
+    """
+    Point the modules main.py uses at the mocks. Patching the attributes on
+    the imported module works whatever order the test files run in (swapping
+    sys.modules entries only works if main.py has not been imported yet).
+    """
+    monkeypatch.setattr(main, "memory", mock_memory)
+    monkeypatch.setattr(main, "ai", mock_ai)
+    monkeypatch.setattr(main, "graph", mock_graph)
+    monkeypatch.setattr(main, "resolve_entity", mock_entity_resolution.resolve_entity)
+
 
 client = TestClient(app)
 
@@ -150,7 +157,9 @@ class TestMemoryPostEndpoint:
     def test_store_memory_database_failure_returns_503(self):
         """Supabase failure returns 503 error."""
         mock_ai.extract_entities.return_value = {"entities": ["test"], "relationships": []}
-        mock_memory.upsert_node.side_effect = RuntimeError("DB error")
+        # Storage goes through insert_resolved_node (upsert_node is only the
+        # fallback when embedding fails).
+        mock_memory.insert_resolved_node.side_effect = RuntimeError("DB error")
 
         response = client.post("/memory", json={"text": "test"})
         assert response.status_code == 503

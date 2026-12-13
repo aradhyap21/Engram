@@ -167,9 +167,12 @@ curl "http://localhost:8000/memory/synthesize?query=urbanization"
 ## Testing
 
 ```bash
-pytest                    # unit tests
+pytest                    # unit tests (no API keys or network needed)
+pytest -m integration     # tests that call the real NVIDIA API (needs NVIDIA_API_KEY)
 pytest --cov=backend      # with coverage (requires pytest-cov)
 ```
+
+[GitHub Actions](.github/workflows/ci.yml) runs the unit tests on Python 3.10, 3.12 and 3.13 and a lint check (`ruff check backend tests --select E7,E9,F`, plus a syntax check of the frontend JavaScript) on every pull request and every push to `main`.
 
 Integration scripts call the real NVIDIA API and use the local SQLite fallback:
 

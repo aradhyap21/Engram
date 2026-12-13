@@ -70,4 +70,8 @@ warn_unused_configs = true
 asyncio_mode = "auto"
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+addopts = "-m 'not integration'"
+markers = [
+    "integration: calls real external services (NVIDIA NIM); run with `pytest -m integration`",
+]
 
