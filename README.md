@@ -50,7 +50,7 @@ Engram/
 │   ├── upload.py                # Document parsing
 │   ├── schema.sql               # Database schema
 │   └── rlm/                     # Recursive Language Model engine & routes
-├── frontend/                    # Web UI (index.html, styles.css, app.js — no build step)
+├── frontend/                    # Web UI (no build step; Cytoscape.js in vendor/)
 ├── tests/                       # Unit tests (pytest)
 │   └── integration/             # Manual end-to-end scripts (need NVIDIA_API_KEY)
 ├── docs/
@@ -100,6 +100,12 @@ NVIDIA_API_KEY=your-nim-api-key
 
 Run [`backend/schema.sql`](backend/schema.sql) in the Supabase SQL editor.
 
+If you created the tables before the `reasoning` column was added, run:
+
+```sql
+alter table public.nodes add column if not exists reasoning text;
+```
+
 ### Run
 
 ```bash
@@ -110,13 +116,16 @@ Then open `frontend/index.html` in a browser. Interactive API docs are available
 
 ### Web UI
 
-The frontend is plain HTML, CSS and JavaScript with no build step:
+Open `frontend/index.html` in a browser while the API is running. It is plain HTML, CSS and JavaScript with no build step; the graph is drawn with a bundled copy of [Cytoscape.js](https://js.cytoscape.org) (`frontend/vendor/`).
 
-- **Store** — save text as memory and see how many nodes and edges were created
-- **Explore** — find causal paths (drawn as an interactive graph) or synthesize an insight
-- **Deep query** — run an RLM query over a long document, with adjustable limits
+- **Graph workspace** — the whole memory graph, always visible. Brightness shows memory strength, faded edges have decayed, dashed red edges are invalidated facts. Pan, zoom, search and filter by entity type.
+- **Store** — type text or drop a PDF, Word, `.txt` or `.md` file. New memories appear in the graph.
+- **Ask** — find causal paths (highlighted in the graph) or synthesize an insight.
+- **Deep** — Recursive Language Model query over a long document.
+- **Review** — decide on entities that entity resolution flagged: merge, keep separate or delete.
+- **Node detail** — click a node for its strength, recalls, aliases, connections and forgetting curve.
 
-The status pill in the top bar shows whether the API is reachable; click it to change the API address (default `http://localhost:8000`).
+A hand-drawn, rotoscoped loader plays while the app connects. The status pill in the top bar shows whether the API is reachable; click it to change the address (default `http://localhost:8000`).
 
 ## API
 
@@ -125,7 +134,11 @@ The status pill in the top bar shows whether the API is reachable; click it to c
 | `/health` | GET | Liveness probe — returns `{"status": "ok"}` |
 | `/memory` | POST | Store text as graph nodes and edges |
 | `/memory/retrieve?query=` | GET | Top-5 causal paths for a query |
-| `/memory/synthesize?query=` | GET | LLM insight from retrieved paths |
+| `/memory/synthesize?query=` | GET | LLM insight from retrieved paths (also returns the paths) |
+| `/memory/upload` | POST | Store a PDF or Word file (multipart `file`); long documents are split into chunks |
+| `/graph` | GET | Every node and edge with current decayed weights, for the UI (read-only) |
+| `/review` | GET | Entities flagged `NEEDS_REVIEW`, each with its most similar existing entities |
+| `/review/{id}` | POST | Resolve a review item: `{"action": "keep" \| "merge" \| "delete", "target_id": "…"}` |
 | `/rlm/query` | POST | Recursive Language Model query over supplied context ([format](docs/rlm/query-structure.md)) |
 
 ### Example

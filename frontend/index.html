@@ -3,153 +3,179 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Engram — Memory Engine</title>
-  <meta name="description" content="Store knowledge as a causal graph and retrieve it with forgetting-curve decay.">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%235b5bd6'/%3E%3Ccircle cx='10' cy='11' r='3' fill='white'/%3E%3Ccircle cx='22' cy='11' r='3' fill='white'/%3E%3Ccircle cx='16' cy='22' r='3' fill='white'/%3E%3Cpath d='M10 11L22 11L16 22Z' fill='none' stroke='white' stroke-width='1.6'/%3E%3C/svg%3E">
+  <title>Engram — memory workspace</title>
+  <meta name="description" content="Store knowledge as a causal graph and recall it with forgetting-curve decay.">
+  <meta name="color-scheme" content="dark">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230e1a2c'/%3E%3Cpath d='M10 11L22 11L16 22Z' fill='none' stroke='%23a78bfa' stroke-width='1.5'/%3E%3Ccircle cx='10' cy='11' r='3' fill='%2322d3ee'/%3E%3Ccircle cx='22' cy='11' r='3' fill='%2322d3ee'/%3E%3Ccircle cx='16' cy='22' r='3' fill='%23a78bfa'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Caveat:wght@700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+
+  <!-- ═════════════ Loader (rotoscoped sketch) ═════════════ -->
+  <div class="loader" id="loader" role="status" aria-live="polite">
+    <svg width="0" height="0" class="sr-only" aria-hidden="true">
+      <filter id="rb1"><feTurbulence type="fractalNoise" baseFrequency="0.035" numOctaves="2" seed="2"/><feDisplacementMap in="SourceGraphic" scale="3.5"/></filter>
+      <filter id="rb2"><feTurbulence type="fractalNoise" baseFrequency="0.035" numOctaves="2" seed="7"/><feDisplacementMap in="SourceGraphic" scale="3.5"/></filter>
+      <filter id="rb3"><feTurbulence type="fractalNoise" baseFrequency="0.035" numOctaves="2" seed="13"/><feDisplacementMap in="SourceGraphic" scale="3.5"/></filter>
+    </svg>
+    <div class="loader-brand">ENGRAM</div>
+    <svg class="boil loader-sketch" id="loader-sketch" viewBox="0 0 420 300" aria-hidden="true"></svg>
+    <p class="boil loader-title">recalling your memories…</p>
+    <svg class="boil loader-bar" viewBox="0 0 340 34" aria-hidden="true">
+      <defs><clipPath id="loader-clip"><rect id="loader-clip-rect" x="0" y="0" width="6" height="34"/></clipPath></defs>
+      <path id="loader-scribble" clip-path="url(#loader-clip)" fill="none" stroke="#22d3ee" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M6,7 C90,4 220,9 334,6 C336,14 333,22 335,29 C230,31 110,27 5,30 C3,22 7,14 6,7 Z" fill="none" stroke="#e6edf7" stroke-width="2" stroke-linejoin="round"/>
+    </svg>
+    <div class="loader-status"><span id="loader-pct">0%</span><span id="loader-hint">tracing nodes</span></div>
+  </div>
+
+  <!-- ═════════════ App ═════════════ -->
   <header class="topbar">
     <div class="brand">
-      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
-        <rect width="32" height="32" rx="8"/>
-        <path d="M10 11L22 11L16 22Z"/>
-        <circle cx="10" cy="11" r="3"/><circle cx="22" cy="11" r="3"/><circle cx="16" cy="22" r="3"/>
-      </svg>
-      <span class="brand-name">Engram</span>
+      <svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#0e1a2c" stroke="#22d3ee" stroke-opacity=".5"/><path d="M10 11L22 11L16 22Z" fill="none" stroke="#a78bfa" stroke-width="1.5"/><circle cx="10" cy="11" r="3" fill="#22d3ee"/><circle cx="22" cy="11" r="3" fill="#22d3ee"/><circle cx="16" cy="22" r="3" fill="#a78bfa"/></svg>
+      <span>ENGRAM</span>
     </div>
-
-    <nav class="tabs" role="tablist" aria-label="Sections">
-      <button class="tab" role="tab" id="tab-store" aria-controls="view-store" aria-selected="true" data-view="store">Store</button>
-      <button class="tab" role="tab" id="tab-explore" aria-controls="view-explore" aria-selected="false" data-view="explore">Explore</button>
-      <button class="tab" role="tab" id="tab-rlm" aria-controls="view-rlm" aria-selected="false" data-view="rlm">Deep query</button>
-    </nav>
-
-    <button class="status" id="status-btn" type="button" aria-haspopup="dialog" title="API connection settings">
-      <span class="status-dot" id="status-dot" data-state="checking"></span>
-      <span id="status-text">Checking API…</span>
+    <div class="stats mono" aria-label="Graph statistics">
+      <span><b id="stat-nodes">–</b> nodes</span>
+      <span><b id="stat-edges">–</b> edges</span>
+      <button type="button" class="stat-review" id="stat-review-btn"><b id="stat-review">–</b> to review</button>
+    </div>
+    <button type="button" class="api-pill" id="api-pill" title="API connection settings">
+      <span class="dot" id="api-dot" data-state="checking"></span>
+      <span id="api-text">Connecting…</span>
+      <span class="mono api-host" id="api-host"></span>
     </button>
   </header>
 
-  <main>
-    <!-- ───────────── STORE ───────────── -->
-    <section class="view" id="view-store" role="tabpanel" aria-labelledby="tab-store">
-      <div class="view-head">
-        <h1>Store a memory</h1>
-        <p>Write or paste text. Engram extracts entities and relationships, resolves them against what it already knows, and adds them to the graph.</p>
+  <div class="workspace">
+    <!-- ───── Tools ───── -->
+    <aside class="tools" aria-label="Tools">
+      <div class="tool-tabs" role="tablist">
+        <button role="tab" class="tool-tab" id="tab-store" aria-controls="panel-store" aria-selected="true" data-tool="store">Store</button>
+        <button role="tab" class="tool-tab" id="tab-ask" aria-controls="panel-ask" aria-selected="false" data-tool="ask">Ask</button>
+        <button role="tab" class="tool-tab" id="tab-deep" aria-controls="panel-deep" aria-selected="false" data-tool="deep">Deep</button>
+        <button role="tab" class="tool-tab" id="tab-review" aria-controls="panel-review" aria-selected="false" data-tool="review">Review <span class="count" id="review-count" hidden></span></button>
       </div>
 
-      <div class="grid-2">
-        <form class="card" id="store-form">
+      <!-- Store -->
+      <section class="panel" id="panel-store" role="tabpanel" aria-labelledby="tab-store">
+        <h2>Store a memory</h2>
+        <form id="store-form" class="stack">
           <label class="label" for="store-text">Text</label>
-          <textarea id="store-text" rows="9" placeholder="e.g. The Industrial Revolution caused urbanization and led to the invention of the steam engine by James Watt." required></textarea>
-          <div class="row between">
-            <div class="row gap-sm">
-              <button type="button" class="btn ghost sm" id="store-sample">Use an example</button>
-              <span class="muted small" id="store-count">0 characters</span>
-            </div>
-            <button type="submit" class="btn primary" id="store-submit">Store memory</button>
+          <textarea id="store-text" rows="5" placeholder="Type or paste something to remember…"></textarea>
+          <label class="dropzone" id="dropzone">
+            <input type="file" id="store-file" accept=".pdf,.docx,.doc,.txt,.md" hidden>
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 001 1h14a1 1 0 001-1v-3"/></svg>
+            <span>Drop a PDF, Word or text file</span>
+            <small>or <u>browse</u> · long files are split into chunks</small>
+          </label>
+          <button type="submit" class="btn primary" id="store-submit">Store memory</button>
+        </form>
+        <h3 class="eyebrow">Recent</h3>
+        <ol class="recent" id="recent"><li class="muted small">Nothing stored in this session yet.</li></ol>
+      </section>
+
+      <!-- Ask -->
+      <section class="panel" id="panel-ask" role="tabpanel" aria-labelledby="tab-ask" hidden>
+        <h2>Ask your memory</h2>
+        <form id="ask-form" class="stack">
+          <label class="label" for="ask-query">Question</label>
+          <input id="ask-query" type="text" placeholder="e.g. What led to urbanization?" autocomplete="off">
+          <div class="row">
+            <button type="submit" class="btn outline" data-mode="retrieve" id="ask-retrieve">Find paths</button>
+            <button type="submit" class="btn primary" data-mode="synthesize" id="ask-synth">Synthesize</button>
           </div>
         </form>
+        <div id="ask-result" class="stack"></div>
+      </section>
 
-        <aside class="card">
+      <!-- Deep query -->
+      <section class="panel" id="panel-deep" role="tabpanel" aria-labelledby="tab-deep" hidden>
+        <h2>Deep query <span class="tag violet">RLM</span></h2>
+        <form id="deep-form" class="stack">
           <div class="row between">
-            <h2 class="card-title">This session</h2>
-            <span class="muted small" id="history-total"></span>
+            <label class="label" for="deep-context">Context</label>
+            <label class="btn ghost sm">Load file<input type="file" id="deep-file" accept=".txt,.md,.csv,.json,text/plain" hidden></label>
           </div>
-          <ol class="history" id="store-history">
-            <li class="empty">Memories you store will appear here.</li>
-          </ol>
-        </aside>
-      </div>
-    </section>
-
-    <!-- ───────────── EXPLORE ───────────── -->
-    <section class="view" id="view-explore" role="tabpanel" aria-labelledby="tab-explore" hidden>
-      <div class="view-head">
-        <h1>Explore memory</h1>
-        <p>Ask about something you've stored. Engram finds the strongest causal paths, with older and less-used links fading over time.</p>
-      </div>
-
-      <form class="search card" id="explore-form">
-        <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-        <input id="explore-query" type="search" placeholder="e.g. What led to urbanization?" autocomplete="off" aria-label="Query" required>
-        <button type="submit" class="btn secondary" data-mode="retrieve" id="explore-retrieve">Find paths</button>
-        <button type="submit" class="btn primary" data-mode="synthesize" id="explore-synthesize">Synthesize insight</button>
-      </form>
-
-      <div id="explore-results" class="stack">
-        <div class="placeholder card">
-          <svg viewBox="0 0 120 64" aria-hidden="true" class="placeholder-art">
-            <path d="M20 32 C40 8, 60 8, 60 32 S80 56, 100 32"/>
-            <circle cx="20" cy="32" r="7"/><circle cx="60" cy="32" r="7"/><circle cx="100" cy="32" r="7"/>
-          </svg>
-          <p>Results will appear here as a graph of connected memories.</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- ───────────── RLM ───────────── -->
-    <section class="view" id="view-rlm" role="tabpanel" aria-labelledby="tab-rlm" hidden>
-      <div class="view-head">
-        <h1>Deep query <span class="badge">RLM</span></h1>
-        <p>Ask a question over a long document. A Recursive Language Model writes code to read the text and calls itself on slices of it.</p>
-      </div>
-
-      <div class="grid-2 wide-left">
-        <form class="card" id="rlm-form">
-          <div class="row between">
-            <label class="label" for="rlm-context">Context</label>
-            <label class="btn ghost sm file-btn">
-              Load .txt / .md
-              <input type="file" id="rlm-file" accept=".txt,.md,.csv,.json,text/plain" hidden>
-            </label>
-          </div>
-          <textarea id="rlm-context" rows="12" placeholder="Paste a long document, transcript or log here…"></textarea>
-          <span class="muted small" id="rlm-count">0 characters</span>
-
-          <label class="label" for="rlm-query">Question</label>
-          <input id="rlm-query" type="text" placeholder="e.g. Which customers mentioned pricing, and what did they say?" required>
-
-          <details class="advanced">
+          <textarea id="deep-context" rows="6" placeholder="Paste a long document, transcript or log…"></textarea>
+          <span class="muted small mono" id="deep-count">0 characters</span>
+          <label class="label" for="deep-query">Question</label>
+          <input id="deep-query" type="text" placeholder="e.g. Which customers mentioned pricing?" autocomplete="off">
+          <details class="limits">
             <summary>Limits</summary>
-            <div class="limits">
-              <label>Max recursion depth<input type="number" id="cap-depth" min="1" max="20" placeholder="5"></label>
-              <label>Max LLM sub-calls<input type="number" id="cap-subcalls" min="1" max="100" placeholder="15"></label>
-              <label>Max seconds<input type="number" id="cap-seconds" min="1" max="600" step="1" placeholder="60"></label>
-              <label>Max tokens<input type="number" id="cap-tokens" min="1000" step="1000" placeholder="100000"></label>
+            <div class="limits-grid">
+              <label>Depth<input type="number" id="cap-depth" min="1" max="20" placeholder="5"></label>
+              <label>LLM calls<input type="number" id="cap-calls" min="1" max="100" placeholder="15"></label>
+              <label>Seconds<input type="number" id="cap-secs" min="1" max="600" placeholder="60"></label>
+              <label>Tokens<input type="number" id="cap-tokens" min="1000" step="1000" placeholder="100000"></label>
             </div>
           </details>
-
-          <div class="row end">
-            <button type="submit" class="btn primary" id="rlm-submit">Run query</button>
-          </div>
+          <button type="submit" class="btn violet" id="deep-submit">Run deep query</button>
         </form>
+        <div id="deep-result" class="stack"></div>
+      </section>
 
-        <div id="rlm-result" class="stack">
-          <div class="placeholder card">
-            <p>The answer and run statistics will appear here.</p>
-          </div>
+      <!-- Review -->
+      <section class="panel" id="panel-review" role="tabpanel" aria-labelledby="tab-review" hidden>
+        <h2>Review queue</h2>
+        <p class="muted small">Entity resolution wasn't sure about these. Decide whether each is new or a duplicate.</p>
+        <div id="review-list" class="stack"></div>
+      </section>
+    </aside>
+
+    <!-- ───── Graph ───── -->
+    <section class="graph-area" aria-label="Memory graph">
+      <div class="graph-toolbar">
+        <input type="search" id="graph-search" placeholder="Search nodes…" aria-label="Search nodes" autocomplete="off">
+        <div class="type-chips" id="type-chips" aria-label="Filter by type"></div>
+      </div>
+      <div class="graph-stage">
+        <div id="cy" aria-label="Interactive memory graph"></div>
+        <div class="graph-overlay" id="graph-overlay" hidden></div>
+        <div class="zoom">
+          <button type="button" class="icon-btn" id="zoom-in" aria-label="Zoom in">+</button>
+          <button type="button" class="icon-btn" id="zoom-out" aria-label="Zoom out">−</button>
+          <button type="button" class="icon-btn wide" id="zoom-fit">Fit</button>
+          <button type="button" class="icon-btn wide" id="graph-refresh" aria-label="Reload graph">↻</button>
+        </div>
+        <div class="graph-legend mono">
+          <span>brightness = memory strength</span>
+          <span><i class="lg-dash"></i> invalidated fact</span>
+          <span><i class="lg-path"></i> query path</span>
         </div>
       </div>
     </section>
-  </main>
+
+    <!-- ───── Node detail ───── -->
+    <aside class="detail" id="detail" aria-label="Node detail" aria-live="polite">
+      <div class="detail-empty" id="detail-empty">
+        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#3b4d6b" stroke-width="1.4" aria-hidden="true"><circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="7" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.3 7.5h7.4M7.2 9.2l3.6 6.6M16.8 9.2l-3.6 6.6"/></svg>
+        <p>Select a node to see its strength, connections and forgetting curve.</p>
+      </div>
+      <div id="detail-body" hidden></div>
+    </aside>
+  </div>
 
   <dialog id="settings">
     <form method="dialog" class="dialog-body" id="settings-form">
       <h2>API connection</h2>
-      <p class="muted">Start the backend with <code>uvicorn backend.main:app --port 8000</code>, then point the app at it.</p>
+      <p class="muted small">Start the backend with <code>uvicorn backend.main:app --port 8000</code>, then point the app at it.</p>
       <label class="label" for="api-base">API base URL</label>
       <input id="api-base" type="url" placeholder="http://localhost:8000" required>
-      <div class="row end gap-sm">
+      <div class="row end">
         <button type="button" class="btn ghost" id="settings-cancel">Cancel</button>
-        <button type="submit" class="btn primary" value="save">Save &amp; reconnect</button>
+        <button type="submit" class="btn primary">Save &amp; reconnect</button>
       </div>
     </form>
   </dialog>
 
-  <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
 
+  <script src="vendor/cytoscape/cytoscape.min.js"></script>
+  <script src="loader.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

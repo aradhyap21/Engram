@@ -1,565 +1,733 @@
 /* ==========================================================================
-   Engram — frontend
-   Plain JavaScript, no build step. Talks to the FastAPI backend over HTTP.
+   Engram — graph workspace
+   Plain JavaScript. Talks to the FastAPI backend; draws the graph with
+   Cytoscape.js (vendor/cytoscape). No build step.
    ========================================================================== */
 'use strict';
 
-/* ---------- Config ---------- */
+/* ───────────────────────── Config & helpers ───────────────────────── */
 
 const STORAGE_KEY = 'engram.apiBase';
-const DEFAULT_API = 'http://localhost:8000';
 const HEALTH_INTERVAL_MS = 15000;
+const DAY_MS = 86400000;
 
-function defaultApiBase() {
-  // When the page is served by the API itself, talk to the same origin.
-  if (location.protocol.startsWith('http') && location.port === '8000') return location.origin;
-  return DEFAULT_API;
-}
+let apiBase = (localStorage.getItem(STORAGE_KEY) ||
+  (location.protocol.startsWith('http') && location.port === '8000' ? location.origin : 'http://localhost:8000')
+).replace(/\/+$/, '');
 
-let apiBase = (localStorage.getItem(STORAGE_KEY) || defaultApiBase()).replace(/\/+$/, '');
+const $ = (sel) => document.querySelector(sel);
 
-/* ---------- Helpers ---------- */
-
-const $ = (sel, root = document) => root.querySelector(sel);
-
-function escapeHtml(value) {
+function esc(value) {
   return String(value ?? '')
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
-
-function plural(n, word) {
-  return `${n} ${word}${n === 1 ? '' : 's'}`;
-}
-
-function formatNumber(n) {
-  return Number(n || 0).toLocaleString();
-}
+const plural = (n, one, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 class ApiError extends Error {
-  constructor(message, { network = false, status = 0 } = {}) {
-    super(message);
-    this.network = network;
-    this.status = status;
-  }
+  constructor(message, network = false) { super(message); this.network = network; }
 }
 
-async function api(path, { method = 'GET', body } = {}) {
+async function api(path, { method = 'GET', json, form } = {}) {
   let res;
   try {
     res = await fetch(apiBase + path, {
       method,
-      headers: body ? { 'Content-Type': 'application/json' } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
+      headers: json ? { 'Content-Type': 'application/json' } : undefined,
+      body: json ? JSON.stringify(json) : form,
     });
   } catch {
-    throw new ApiError(`Can't reach the API at ${apiBase}.`, { network: true });
+    throw new ApiError(`Can't reach the API at ${apiBase}.`, true);
   }
-
   let data = null;
-  try { data = await res.json(); } catch { /* non-JSON body */ }
-
-  if (!res.ok || (data && data.error)) {
-    let message = data?.error || `Request failed with status ${res.status}.`;
-    if (Array.isArray(data?.detail)) {
-      message = data.detail.map((d) => `${(d.loc || []).slice(1).join('.')}: ${d.msg}`).join('; ');
-    } else if (typeof data?.detail === 'string') {
-      message = data.detail;
-    }
-    throw new ApiError(message, { status: res.status });
+  try { data = await res.json(); } catch { /* empty or non-JSON body */ }
+  if (!res.ok || data?.error) {
+    let msg = data?.error || `Request failed (${res.status}).`;
+    if (Array.isArray(data?.detail)) msg = data.detail.map((d) => d.msg).join('; ');
+    else if (typeof data?.detail === 'string') msg = data.detail;
+    throw new ApiError(msg);
   }
   return data;
 }
 
-function toast(message, kind = 'info') {
-  const el = document.createElement('div');
-  el.className = `toast ${kind}`;
-  el.textContent = message;
-  $('#toasts').append(el);
-  setTimeout(() => el.remove(), 4500);
+function toast(message, kind = '') {
+  const t = document.createElement('div');
+  t.className = `toast ${kind}`;
+  t.textContent = message;
+  $('#toasts').append(t);
+  setTimeout(() => t.remove(), 4500);
 }
 
-function setBusy(button, busy, label) {
-  if (busy) {
-    button.dataset.label = button.innerHTML;
-    button.innerHTML = `<span class="spinner" aria-hidden="true"></span>${escapeHtml(label)}`;
-  } else if (button.dataset.label) {
-    button.innerHTML = button.dataset.label;
+function busy(btn, on, label = 'Working…') {
+  if (on) {
+    btn.dataset.html = btn.innerHTML;
+    btn.innerHTML = `<span class="spinner" aria-hidden="true"></span>${esc(label)}`;
+  } else if (btn.dataset.html) {
+    btn.innerHTML = btn.dataset.html;
   }
-  button.disabled = busy;
+  btn.disabled = on;
 }
 
-function errorCard(err) {
-  const hint = err.network
-    ? `Make sure the backend is running (<code>uvicorn backend.main:app --port 8000</code>) or change the address in the connection settings.`
-    : '';
-  return `
-    <div class="card error-card" role="alert">
-      <h3>${err.network ? 'API unreachable' : 'Something went wrong'}</h3>
-      <p>${escapeHtml(err.message)}</p>
-      ${hint ? `<p class="muted" style="margin-top:8px">${hint}</p>` : ''}
-    </div>`;
+function errorHtml(err) {
+  return `<div class="error-card" role="alert"><strong>${err.network ? 'API unreachable' : 'Something went wrong'}</strong>${esc(err.message)}</div>`;
 }
 
-function skeletonCard(lines = 3) {
-  return `<div class="card">${'<div class="skeleton"></div>'.repeat(lines)}</div>`;
-}
+/* ───────────────────────── API status & settings ───────────────────────── */
 
-/* ---------- Tabs ---------- */
-
-const VIEWS = ['store', 'explore', 'rlm'];
-
-function showView(name, { focus = false } = {}) {
-  if (!VIEWS.includes(name)) name = 'store';
-  for (const v of VIEWS) {
-    const active = v === name;
-    $(`#tab-${v}`).setAttribute('aria-selected', String(active));
-    $(`#tab-${v}`).tabIndex = active ? 0 : -1;
-    $(`#view-${v}`).hidden = !active;
-  }
-  if (location.hash !== `#${name}`) history.replaceState(null, '', `#${name}`);
-  if (focus) $(`#tab-${name}`).focus();
-}
-
-function initTabs() {
-  document.querySelectorAll('.tab').forEach((tab) => {
-    tab.addEventListener('click', () => showView(tab.dataset.view));
-    tab.addEventListener('keydown', (e) => {
-      const i = VIEWS.indexOf(tab.dataset.view);
-      if (e.key === 'ArrowRight') showView(VIEWS[(i + 1) % VIEWS.length], { focus: true });
-      if (e.key === 'ArrowLeft') showView(VIEWS[(i + VIEWS.length - 1) % VIEWS.length], { focus: true });
-    });
-  });
-  window.addEventListener('hashchange', () => showView(location.hash.slice(1)));
-  showView(location.hash.slice(1) || 'store');
-}
-
-/* ---------- API status & settings ---------- */
-
-let healthTimer = null;
+let online = false;
 
 async function checkHealth() {
-  const dot = $('#status-dot');
-  const text = $('#status-text');
-  dot.dataset.state = 'checking';
+  const dot = $('#api-dot');
   try {
-    const res = await fetch(apiBase + '/health', { cache: 'no-store' });
-    const ok = res.ok && (await res.json())?.status === 'ok';
-    dot.dataset.state = ok ? 'online' : 'offline';
-    text.textContent = ok ? 'API online' : 'API error';
+    const res = await fetch(`${apiBase}/health`, { cache: 'no-store' });
+    online = res.ok && (await res.json())?.status === 'ok';
   } catch {
-    dot.dataset.state = 'offline';
-    text.textContent = 'API offline';
+    online = false;
   }
-  $('#status-btn').title = `API: ${apiBase} — click to change`;
-}
-
-function startHealthChecks() {
-  clearInterval(healthTimer);
-  checkHealth();
-  healthTimer = setInterval(checkHealth, HEALTH_INTERVAL_MS);
+  dot.dataset.state = online ? 'online' : 'offline';
+  $('#api-text').textContent = online ? 'API online' : 'API offline';
+  $('#api-host').textContent = `· ${apiBase.replace(/^https?:\/\//, '')}`;
+  return online;
 }
 
 function initSettings() {
   const dialog = $('#settings');
   const input = $('#api-base');
-  $('#status-btn').addEventListener('click', () => {
-    input.value = apiBase;
-    dialog.showModal();
-    input.select();
-  });
+  $('#api-pill').addEventListener('click', () => { input.value = apiBase; dialog.showModal(); });
   $('#settings-cancel').addEventListener('click', () => dialog.close());
-  $('#settings-form').addEventListener('submit', () => {
-    const value = input.value.trim().replace(/\/+$/, '');
-    if (!value) return;
-    apiBase = value;
+  $('#settings-form').addEventListener('submit', async () => {
+    apiBase = input.value.trim().replace(/\/+$/, '');
     localStorage.setItem(STORAGE_KEY, apiBase);
-    startHealthChecks();
-    toast(`Connecting to ${apiBase}`);
+    toast(`Connecting to ${apiBase}…`);
+    if (await checkHealth()) { await loadGraph(); loadReview(); }
+    else showOverlay('offline');
+  });
+  setInterval(checkHealth, HEALTH_INTERVAL_MS);
+}
+
+/* ───────────────────────── Tool tabs ───────────────────────── */
+
+const TOOLS = ['store', 'ask', 'deep', 'review'];
+
+function showTool(name) {
+  for (const t of TOOLS) {
+    const on = t === name;
+    $(`#tab-${t}`).setAttribute('aria-selected', String(on));
+    $(`#tab-${t}`).tabIndex = on ? 0 : -1;
+    $(`#panel-${t}`).hidden = !on;
+  }
+  if (name === 'review') loadReview();
+  if (name !== 'ask') clearHighlight();
+}
+
+function initTabs() {
+  document.querySelectorAll('.tool-tab').forEach((tab) => {
+    tab.addEventListener('click', () => showTool(tab.dataset.tool));
+    tab.addEventListener('keydown', (e) => {
+      const i = TOOLS.indexOf(tab.dataset.tool);
+      const next = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+      if (next) {
+        const t = TOOLS[(i + next + TOOLS.length) % TOOLS.length];
+        showTool(t);
+        $(`#tab-${t}`).focus();
+      }
+    });
+  });
+  $('#stat-review-btn').addEventListener('click', () => showTool('review'));
+}
+
+/* ───────────────────────── Graph ───────────────────────── */
+
+const TYPE_COLORS = {
+  event: '#22d3ee', concept: '#a78bfa', invention: '#f0abfc', person: '#93c5fd',
+  place: '#93c5fd', organization: '#fcd34d', entity: '#a78bfa',
+};
+const FALLBACK_COLORS = ['#5eead4', '#fda4af', '#c4b5fd', '#7dd3fc', '#fde68a', '#bef264'];
+const typeColor = (type) => {
+  const t = (type || 'entity').toLowerCase();
+  if (TYPE_COLORS[t]) return TYPE_COLORS[t];
+  let h = 0;
+  for (const ch of t) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return FALLBACK_COLORS[h % FALLBACK_COLORS.length];
+};
+
+const graphState = { nodes: new Map(), edges: [], hiddenTypes: new Set(), selected: null, highlighted: false };
+let cy = null;
+
+function initCy() {
+  cy = cytoscape({
+    container: $('#cy'),
+    minZoom: 0.1,
+    maxZoom: 4,
+    boxSelectionEnabled: false,
+    style: [
+      { selector: 'node', style: {
+        'background-color': 'data(color)', 'background-opacity': 'data(alpha)',
+        width: 'data(size)', height: 'data(size)',
+        'underlay-color': 'data(color)', 'underlay-opacity': 'data(glow)', 'underlay-padding': 'data(glowPad)', 'underlay-shape': 'ellipse',
+        label: 'data(label)', color: '#c7d2e3', 'font-family': 'Inter, sans-serif', 'font-size': 11,
+        'text-valign': 'bottom', 'text-margin-y': 5, 'text-max-width': 140, 'text-wrap': 'ellipsis',
+        'text-background-color': '#070b14', 'text-background-opacity': 0.75, 'text-background-padding': 2, 'text-background-shape': 'roundrectangle',
+        'min-zoomed-font-size': 7,
+      } },
+      { selector: 'edge', style: {
+        width: 1.3, 'line-color': '#a78bfa', 'line-opacity': 'data(alpha)', 'curve-style': 'bezier',
+        'target-arrow-shape': 'triangle', 'target-arrow-color': '#a78bfa', 'arrow-scale': 0.7,
+        label: 'data(label)', 'font-family': 'JetBrains Mono, monospace', 'font-size': 9, color: '#a9b6cc',
+        'text-rotation': 'autorotate', 'text-background-color': '#070b14', 'text-background-opacity': 0.8, 'text-background-padding': 1,
+        'min-zoomed-font-size': 9,
+      } },
+      { selector: 'edge.invalid', style: { 'line-style': 'dashed', 'line-color': '#f87171', 'target-arrow-color': '#f87171', 'line-opacity': 0.8, color: '#f87171' } },
+      { selector: '.faded', style: { opacity: 0.12 } },
+      { selector: 'node.path', style: { 'background-color': '#22d3ee', 'background-opacity': 1, 'underlay-color': '#22d3ee', 'underlay-opacity': 0.45, color: '#ffffff' } },
+      { selector: 'edge.path', style: { 'line-color': '#22d3ee', 'target-arrow-color': '#22d3ee', width: 3, 'line-opacity': 1, color: '#67e8f9', 'z-index': 10, 'min-zoomed-font-size': 4 } },
+      { selector: 'node.match', style: { 'border-width': 2, 'border-color': '#22d3ee' } },
+      { selector: 'node.sel', style: { 'border-width': 3, 'border-color': '#ffffff', color: '#ffffff', 'font-weight': 600, 'z-index': 20 } },
+      { selector: '.hidden', style: { display: 'none' } },
+    ],
+  });
+  cy.on('tap', 'node', (e) => selectNode(e.target.id()));
+  cy.on('tap', (e) => { if (e.target === cy) selectNode(null); });
+}
+
+const FIT_MAX_ZOOM = 1.15;
+
+/** Fit `eles` in view without zooming in further than FIT_MAX_ZOOM. */
+function fitView(eles, padding = 50, duration = 400) {
+  if (!eles || !eles.length) return;
+  const bb = eles.boundingBox();
+  const zoom = clamp(Math.min((cy.width() - 2 * padding) / Math.max(bb.w, 1), (cy.height() - 2 * padding) / Math.max(bb.h, 1)),
+    cy.minZoom(), FIT_MAX_ZOOM);
+  const pan = { x: cy.width() / 2 - zoom * (bb.x1 + bb.w / 2), y: cy.height() / 2 - zoom * (bb.y1 + bb.h / 2) };
+  if (duration) cy.animate({ zoom, pan, duration });
+  else cy.viewport({ zoom, pan });
+}
+
+function toElements(data) {
+  const strengths = data.nodes.map((n) => Number(n.strength) || 1);
+  const lo = Math.min(...strengths, 1);
+  const hi = Math.max(...strengths, 1);
+  const els = [];
+  for (const n of data.nodes) {
+    const s = hi > lo ? ((Number(n.strength) || 1) - lo) / (hi - lo) : 0.6;
+    const k = 0.25 + 0.75 * s;
+    els.push({ group: 'nodes', data: {
+      id: n.id, label: n.content || '(unnamed)', type: (n.entity_type || 'entity').toLowerCase(), color: typeColor(n.entity_type),
+      size: Math.round(16 + 20 * k), alpha: +(0.45 + 0.55 * k).toFixed(2), glow: +(0.12 + 0.38 * k).toFixed(2), glowPad: Math.round(3 + 11 * k),
+    } });
+  }
+  for (const e of data.edges) {
+    if (!graphState.nodes.has(e.from_id) || !graphState.nodes.has(e.to_id)) continue;
+    els.push({ group: 'edges', classes: e.invalid_at ? 'invalid' : '', data: {
+      id: e.id, source: e.from_id, target: e.to_id, label: e.relationship || 'related',
+      alpha: +clamp(0.2 + 0.8 * (Number(e.decayed_weight) || 0), 0.2, 1).toFixed(2),
+    } });
+  }
+  return els;
+}
+
+function showOverlay(kind, message) {
+  const o = $('#graph-overlay');
+  if (!kind) { o.hidden = true; o.innerHTML = ''; return; }
+  o.hidden = false;
+  if (kind === 'empty') {
+    o.innerHTML = `<h3>nothing remembered yet</h3><p>Store some text or a document on the left and it will appear here.</p>`;
+  } else if (kind === 'offline') {
+    o.innerHTML = `<h3>can't reach your memory</h3>
+      <p>No API at <code>${esc(apiBase)}</code>. Start it with <code>uvicorn backend.main:app --port 8000</code>.</p>
+      <div class="row"><button class="btn primary" id="ov-retry">Retry</button><button class="btn ghost" id="ov-settings">Change address</button></div>`;
+    $('#ov-retry').onclick = async () => { if (await checkHealth()) { await loadGraph(); loadReview(); } else toast('Still offline.', 'error'); };
+    $('#ov-settings').onclick = () => $('#api-pill').click();
+  } else {
+    o.innerHTML = `<h3>something went wrong</h3><p>${esc(message)}</p>`;
+  }
+}
+
+function updateStats() {
+  $('#stat-nodes').textContent = graphState.nodes.size.toLocaleString();
+  $('#stat-edges').textContent = graphState.edges.length.toLocaleString();
+}
+
+function buildTypeChips() {
+  const counts = new Map();
+  for (const n of graphState.nodes.values()) {
+    const t = (n.entity_type || 'entity').toLowerCase();
+    counts.set(t, (counts.get(t) || 0) + 1);
+  }
+  const box = $('#type-chips');
+  box.innerHTML = counts.size < 2 ? '' : [...counts].sort((a, b) => b[1] - a[1]).map(([t, c]) =>
+    `<button type="button" class="chip" data-type="${esc(t)}" aria-pressed="${!graphState.hiddenTypes.has(t)}"><i style="background:${typeColor(t)}"></i>${esc(t)} <span class="mono">${c}</span></button>`
+  ).join('');
+  box.querySelectorAll('.chip').forEach((chip) => chip.addEventListener('click', () => {
+    const t = chip.dataset.type;
+    graphState.hiddenTypes.has(t) ? graphState.hiddenTypes.delete(t) : graphState.hiddenTypes.add(t);
+    chip.setAttribute('aria-pressed', String(!graphState.hiddenTypes.has(t)));
+    applyTypeFilter();
+  }));
+}
+
+function applyTypeFilter() {
+  cy.nodes().forEach((n) => n.toggleClass('hidden', graphState.hiddenTypes.has(n.data('type'))));
+}
+
+async function loadGraph({ focusIds = [] } = {}) {
+  let data;
+  try {
+    data = await api('/graph');
+  } catch (err) {
+    if (err.network) showOverlay('offline'); else showOverlay('error', err.message);
+    return false;
+  }
+  const previous = new Map(cy.nodes().map((n) => [n.id(), { ...n.position() }]));
+  graphState.nodes = new Map(data.nodes.map((n) => [n.id, n]));
+  graphState.edges = data.edges;
+
+  cy.batch(() => {
+    cy.elements().remove();
+    cy.add(toElements(data));
+    cy.nodes().forEach((n) => { if (previous.has(n.id())) n.position(previous.get(n.id())); });
+  });
+  applyTypeFilter();
+  buildTypeChips();
+  updateStats();
+  showOverlay(data.nodes.length ? null : 'empty');
+
+  if (data.nodes.length) {
+    const fresh = previous.size === 0;
+    const layout = cy.layout({
+      name: 'cose', animate: false, randomize: fresh, fit: false,
+      nodeRepulsion: () => 400000, idealEdgeLength: () => 110, nodeOverlap: 40, gravity: 0.3,
+      componentSpacing: 120, numIter: 1500,
+    });
+    layout.one('layoutstop', () => {
+      const focus = cy.nodes().filter((n) => focusIds.includes(n.id()));
+      if (focus.length) fitView(focus.closedNeighborhood(), 80, 500);
+      else if (fresh) fitView(cy.elements(':visible'), 50, 0);
+    });
+    layout.run();
+  }
+  if (graphState.selected && !graphState.nodes.has(graphState.selected)) selectNode(null);
+  else if (graphState.selected) selectNode(graphState.selected, { center: false });
+  return true;
+}
+
+function initGraphToolbar() {
+  $('#zoom-in').onclick = () => cy.zoom({ level: cy.zoom() * 1.25, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } });
+  $('#zoom-out').onclick = () => cy.zoom({ level: cy.zoom() / 1.25, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } });
+  $('#zoom-fit').onclick = () => fitView(cy.elements(':visible'), 50, 300);
+  $('#graph-refresh').onclick = async () => { if (await loadGraph()) toast('Graph reloaded.'); };
+
+  const search = $('#graph-search');
+  search.addEventListener('input', () => {
+    const q = search.value.trim().toLowerCase();
+    cy.batch(() => {
+      cy.elements().removeClass('match faded');
+      if (!q) return;
+      const hits = cy.nodes().filter((n) => {
+        const node = graphState.nodes.get(n.id());
+        return [node.content, ...(node.aliases || [])].some((s) => String(s || '').toLowerCase().includes(q));
+      });
+      hits.addClass('match');
+      cy.elements().not(hits.closedNeighborhood()).addClass('faded');
+    });
+  });
+  search.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const first = cy.nodes('.match').first();
+    if (first.length) selectNode(first.id());
   });
 }
 
-/* ---------- Store ---------- */
+/* ───────────────────────── Path highlighting ───────────────────────── */
 
-const EXAMPLES = [
-  'The Industrial Revolution caused urbanization and led to the invention of the steam engine by James Watt.',
-  'Marie Curie discovered polonium and radium, which led to advances in cancer radiotherapy.',
-  'Sarah Chen moved from Boston to Seattle in March 2024 to join Northwind as a data engineer.',
-  'The invention of the printing press by Johannes Gutenberg accelerated the spread of the Reformation.',
-];
-let exampleIndex = 0;
-let storedCount = 0;
-
-function updateCount(textarea, label) {
-  label.textContent = `${formatNumber(textarea.value.length)} characters`;
+function highlightPaths(paths) {
+  clearHighlight();
+  const nodeIds = new Set();
+  const edges = cy.collection();
+  for (const p of paths) {
+    const ids = (p.path || []).map((n) => n.id);
+    ids.forEach((id) => nodeIds.add(id));
+    for (let i = 0; i < ids.length - 1; i++) {
+      edges.merge(cy.edges().filter((e) => e.data('source') === ids[i] && e.data('target') === ids[i + 1]));
+    }
+  }
+  const nodes = cy.nodes().filter((n) => nodeIds.has(n.id()));
+  if (!nodes.length) return;
+  graphState.highlighted = true;
+  cy.batch(() => {
+    cy.elements().addClass('faded');
+    nodes.union(edges).removeClass('faded').addClass('path');
+  });
+  fitView(nodes, 90, 450);
 }
 
-function addHistory(text, result) {
-  const list = $('#store-history');
-  list.querySelector('.empty')?.remove();
-  const item = document.createElement('li');
-  item.className = 'history-item flash';
-  const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  item.innerHTML = `
-    <p>${escapeHtml(text)}</p>
-    <div class="history-meta">
-      <span><strong>${result.nodes_stored ?? 0}</strong> nodes</span>
-      <span><strong>${result.edges_stored ?? 0}</strong> edges</span>
-      <span style="margin-left:auto">${time}</span>
-    </div>`;
-  list.prepend(item);
-  storedCount += 1;
-  $('#history-total').textContent = `${storedCount} ${storedCount === 1 ? 'memory' : 'memories'}`;
+function clearHighlight() {
+  if (!cy || !graphState.highlighted) return;
+  graphState.highlighted = false;
+  cy.elements().removeClass('path faded');
+}
+
+/* ───────────────────────── Node detail ───────────────────────── */
+
+function ageDays(iso) {
+  const t = Date.parse(iso || '');
+  return Number.isFinite(t) ? Math.max(0, (Date.now() - t) / DAY_MS) : null;
+}
+const fmtAge = (d) => d == null ? 'unknown' : d < 1 ? `${Math.max(1, Math.round(d * 24))} h` : `${d.toFixed(d < 10 ? 1 : 0)} days`;
+
+function curveSvg(S, points, label) {
+  const maxT = clamp(Math.ceil(Math.max(7, ...points.map((p) => p.t * 1.2))), 7, 365);
+  const X = (t) => 24 + (t / maxT) * 226;
+  const Y = (r) => 92 - r * 80;
+  let d = '';
+  for (let i = 0; i <= 60; i++) {
+    const t = (i / 60) * maxT;
+    d += `${i ? 'L' : 'M'}${X(t).toFixed(1)},${Y(Math.exp(-t / S)).toFixed(1)} `;
+  }
+  const dots = points.map((p) =>
+    `<circle cx="${X(p.t).toFixed(1)}" cy="${Y(p.r).toFixed(1)}" r="3.5" fill="${p.invalid ? '#f87171' : '#fbbf24'}"><title>${esc(p.label)}: ${Math.round(p.r * 100)}% after ${esc(fmtAge(p.t))}</title></circle>`
+  ).join('');
+  return `<svg class="curve" viewBox="0 0 260 108" role="img" aria-label="${esc(label)}">
+    <line x1="24" y1="92" x2="252" y2="92" stroke="#1f2b42"/><line x1="24" y1="10" x2="24" y2="92" stroke="#1f2b42"/>
+    <text x="4" y="15" fill="#8b9bb4" font-size="8" font-family="JetBrains Mono, monospace">1.0</text>
+    <path d="${d}L250,92 L24,92 Z" fill="#22d3ee" fill-opacity=".08"/>
+    <path d="${d}" fill="none" stroke="#22d3ee" stroke-width="2"/>${dots}
+    <text x="24" y="104" fill="#8b9bb4" font-size="8" font-family="JetBrains Mono, monospace">0d</text>
+    <text x="250" y="104" fill="#8b9bb4" font-size="8" font-family="JetBrains Mono, monospace" text-anchor="end">${maxT}d</text>
+  </svg>`;
+}
+
+function selectNode(id, { center = true } = {}) {
+  cy.nodes('.sel').removeClass('sel');
+  graphState.selected = id;
+  const body = $('#detail-body');
+  if (!id || !graphState.nodes.has(id)) {
+    graphState.selected = null;
+    body.hidden = true;
+    $('#detail-empty').hidden = false;
+    return;
+  }
+  const node = graphState.nodes.get(id);
+  const cyNode = cy.getElementById(id);
+  cyNode.addClass('sel');
+  if (center) cy.animate({ center: { eles: cyNode }, duration: 300 });
+
+  const S = Math.max(0.001, Number(node.strength) || 1);
+  const name = (nid) => graphState.nodes.get(nid)?.content || 'unknown';
+  const out = graphState.edges.filter((e) => e.from_id === id);
+  const inc = graphState.edges.filter((e) => e.to_id === id);
+  const points = out.map((e) => {
+    const t = ageDays(e.created_at) ?? 0;
+    return { t, r: Math.exp(-t / S), invalid: !!e.invalid_at, label: `${e.relationship} → ${name(e.to_id)}` };
+  });
+  const active = points.filter((p) => !p.invalid);
+  const retention = active.length ? `${Math.round((active.reduce((a, p) => a + p.r, 0) / active.length) * 100)}%` : '—';
+  const color = typeColor(node.entity_type);
+
+  const link = (e, dir) => {
+    const other = dir === 'out' ? e.to_id : e.from_id;
+    const rel = `<span class="rel${e.invalid_at ? ' invalid' : ''}">${dir === 'in' ? '← ' : ''}${esc(e.relationship || 'related')}${e.invalid_at ? ' ✕' : ''}</span>`;
+    const w = e.invalid_at ? 'invalid' : (Number(e.decayed_weight) || 0).toFixed(2);
+    return `<li>${rel} <button type="button" data-node="${esc(other)}">${esc(name(other))}</button><span class="w">${w}</span></li>`;
+  };
+
+  body.innerHTML = `
+    <div>
+      <div class="eyebrow" style="margin:0">Node${node.pending_review ? ' · <span style="color:var(--amber)">needs review</span>' : ''}</div>
+      <h2 class="detail-title">${esc(node.content)}</h2>
+      <span class="type-pill" style="color:${color};border-color:${color}55">${esc(node.entity_type || 'entity')}</span>
+    </div>
+    <div class="stat-grid three">
+      <div class="stat"><b>${S.toFixed(1)}</b><span>strength</span></div>
+      <div class="stat"><b>${(node.access_count || 0).toLocaleString()}</b><span>recalls</span></div>
+      <div class="stat"><b>${retention}</b><span>link retention</span></div>
+    </div>
+    <div>
+      <div class="row between small muted" style="margin-bottom:8px"><span>Forgetting curve</span><span class="mono">R = e^(−t/S)</span></div>
+      ${curveSvg(S, points, `Forgetting curve for ${node.content}`)}
+      <p class="small muted" style="margin-top:6px">Dots are this node's outgoing links at their current age. Each recall adds 0.1 to strength, flattening the curve.</p>
+    </div>
+    ${node.aliases?.length ? `<div><div class="small muted" style="margin-bottom:6px">Aliases</div><div class="aliases">${node.aliases.map((a) => `<span class="alias">${esc(a)}</span>`).join('')}</div></div>` : ''}
+    <div>
+      <div class="small muted" style="margin-bottom:4px">Connections · ${out.length + inc.length}</div>
+      <ul class="links">${out.map((e) => link(e, 'out')).join('')}${inc.map((e) => link(e, 'in')).join('') || ''}</ul>
+      ${out.length + inc.length ? '' : '<p class="small muted">No connections yet.</p>'}
+    </div>
+    <p class="small muted mono">stored ${esc(fmtAge(ageDays(node.created_at)))} ago</p>`;
+  body.querySelectorAll('[data-node]').forEach((b) => b.addEventListener('click', () => selectNode(b.dataset.node)));
+  $('#detail-empty').hidden = true;
+  body.hidden = false;
+}
+
+/* ───────────────────────── Store ───────────────────────── */
+
+function addRecent(title, meta) {
+  const list = $('#recent');
+  list.querySelector('.muted')?.remove();
+  const li = document.createElement('li');
+  li.className = 'recent-item';
+  li.innerHTML = `<p title="${esc(title)}">${esc(title)}</p><div class="meta">${esc(meta)} · just now</div>`;
+  list.prepend(li);
+}
+
+async function storeText(text, label) {
+  const r = await api('/memory', { method: 'POST', json: { text } });
+  addRecent(label || text, `+${r.nodes_stored} nodes · +${r.edges_stored} edges`);
+  toast(`Stored ${plural(r.nodes_stored, 'node')} and ${plural(r.edges_stored, 'edge')}.`);
+  await loadGraph({ focusIds: r.node_ids || [] });
+}
+
+async function storeFile(file) {
+  const btn = $('#store-submit');
+  const name = file.name.toLowerCase();
+  busy(btn, true, `Reading ${file.name}…`);
+  try {
+    if (/\.(txt|md)$/.test(name)) {
+      const text = (await file.text()).trim();
+      if (!text) throw new ApiError('That file is empty.');
+      await storeText(text, file.name);
+    } else if (/\.(pdf|docx?)$/.test(name)) {
+      const form = new FormData();
+      form.append('file', file);
+      const r = await api('/memory/upload', { method: 'POST', form });
+      const failed = r.chunks_failed ? ` · ${r.chunks_failed} failed` : '';
+      addRecent(file.name, `${plural(r.chunks, 'chunk')} · +${r.nodes_stored} nodes · +${r.edges_stored} edges${failed}`);
+      toast(`Stored ${file.name}: ${plural(r.nodes_stored, 'node')} from ${plural(r.chunks, 'chunk')}.`);
+      await loadGraph({ focusIds: r.node_ids || [] });
+    } else {
+      throw new ApiError('Use a PDF, Word (.docx), .txt or .md file.');
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    busy(btn, false);
+  }
 }
 
 function initStore() {
   const form = $('#store-form');
-  const textarea = $('#store-text');
-  const count = $('#store-count');
-  const submit = $('#store-submit');
-
-  textarea.addEventListener('input', () => updateCount(textarea, count));
-  textarea.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) form.requestSubmit();
-  });
-  $('#store-sample').addEventListener('click', () => {
-    textarea.value = EXAMPLES[exampleIndex++ % EXAMPLES.length];
-    updateCount(textarea, count);
-    textarea.focus();
-  });
-
+  const text = $('#store-text');
+  const zone = $('#dropzone');
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const text = textarea.value.trim();
-    if (!text) return;
-    setBusy(submit, true, 'Storing…');
+    const value = text.value.trim();
+    if (!value) { toast('Type something to store, or drop a file.', 'error'); text.focus(); return; }
+    const btn = $('#store-submit');
+    busy(btn, true, 'Storing…');
     try {
-      const result = await api('/memory', { method: 'POST', body: { text } });
-      addHistory(text, result);
-      toast(`Stored ${plural(result.nodes_stored ?? 0, 'node')} and ${plural(result.edges_stored ?? 0, 'edge')}.`);
-      textarea.value = '';
-      updateCount(textarea, count);
+      await storeText(value);
+      text.value = '';
     } catch (err) {
       toast(err.message, 'error');
     } finally {
-      setBusy(submit, false);
+      busy(btn, false);
     }
   });
+  text.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) form.requestSubmit(); });
+  $('#store-file').addEventListener('change', (e) => { const f = e.target.files?.[0]; if (f) storeFile(f); e.target.value = ''; });
+  ['dragenter', 'dragover'].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.remove('drag'); }));
+  zone.addEventListener('drop', (e) => { const f = e.dataTransfer?.files?.[0]; if (f) storeFile(f); });
 }
 
-/* ---------- Explore: graph layout ---------- */
+/* ───────────────────────── Ask ───────────────────────── */
 
-const NODE_H = 44;
-const COL_GAP = 110;
-const ROW_GAP = 22;
-const PAD = 32;
-
-const measureCtx = document.createElement('canvas').getContext('2d');
-
-function textWidth(text, font = '500 13px system-ui, sans-serif') {
-  measureCtx.font = font;
-  return measureCtx.measureText(text).width;
+function pathListHtml(paths) {
+  return `<ol class="paths">${paths.map((p, i) => {
+    const chain = (p.path || []).map((n, j) =>
+      `${j ? ` <span class="rel">${esc(p.edges?.[j - 1]?.relationship || 'related')}</span> ` : ''}${esc(n.content)}`).join('');
+    return `<li class="path-item" data-i="${i}" tabindex="0"><span class="rank">${i + 1}</span><span>${chain}</span><span class="cost">${(Number(p.total_cost) || 0).toFixed(2)}</span></li>`;
+  }).join('')}</ol>`;
 }
 
-function truncate(text, max = 28) {
-  return text.length > max ? text.slice(0, max - 1) + '…' : text;
-}
-
-/**
- * Merge every path into one graph and lay it out left-to-right:
- * a node's column is the earliest position it appears at in any path.
- */
-function layoutGraph(paths) {
-  const nodes = new Map();
-  const edges = new Map();
-
-  paths.forEach((p, pi) => {
-    (p.path || []).forEach((n, depth) => {
-      const existing = nodes.get(n.id);
-      if (!existing) {
-        nodes.set(n.id, { ...n, depth, paths: new Set([pi]), source: depth === 0 });
-      } else {
-        existing.depth = Math.min(existing.depth, depth);
-        existing.paths.add(pi);
-        existing.source ||= depth === 0;
-      }
-    });
-    (p.edges || []).forEach((e, i) => {
-      const from = p.path[i]?.id;
-      const to = p.path[i + 1]?.id;
-      if (!from || !to) return;
-      const key = `${from}→${to}`;
-      if (!edges.has(key)) edges.set(key, { from, to, label: e.relationship, weight: e.decayed_weight, paths: new Set() });
-      edges.get(key).paths.add(pi);
-    });
-  });
-
-  // Group into columns, measure widths.
-  const columns = [];
-  for (const n of nodes.values()) {
-    n.label = truncate(String(n.content ?? ''));
-    n.w = Math.max(96, Math.ceil(textWidth(n.label)) + 28);
-    (columns[n.depth] ||= []).push(n);
-  }
-
-  let x = PAD;
-  let maxRows = 0;
-  columns.forEach((col = []) => {
-    const colW = Math.max(...col.map((n) => n.w), 0);
-    col.forEach((n, row) => {
-      n.x = x + (colW - n.w) / 2;
-      n.y = PAD + row * (NODE_H + ROW_GAP);
-    });
-    maxRows = Math.max(maxRows, col.length);
-    x += colW + COL_GAP;
-  });
-
-  return {
-    nodes: [...nodes.values()],
-    edges: [...edges.values()],
-    width: x - COL_GAP + PAD,
-    height: PAD * 2 + maxRows * NODE_H + Math.max(0, maxRows - 1) * ROW_GAP,
-  };
-}
-
-function edgePath(a, b) {
-  const y1 = a.y + NODE_H / 2;
-  const y2 = b.y + NODE_H / 2;
-  if (b.x > a.x + a.w) {
-    const x1 = a.x + a.w;
-    const x2 = b.x - 2;
-    const dx = (x2 - x1) / 2;
-    return { d: `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`, lx: (x1 + x2) / 2, ly: (y1 + y2) / 2 - 6 };
-  }
-  // Backward or same-column edge: loop underneath.
-  const x1 = a.x + a.w / 2;
-  const x2 = b.x + b.w / 2;
-  const yb = Math.max(a.y, b.y) + NODE_H + 30;
-  return { d: `M${x1},${a.y + NODE_H} C${x1},${yb} ${x2},${yb} ${x2},${b.y + NODE_H + 2}`, lx: (x1 + x2) / 2, ly: yb - 4 };
-}
-
-function renderGraph(paths) {
-  const g = layoutGraph(paths);
-  const byId = new Map(g.nodes.map((n) => [n.id, n]));
-  const height = g.height + (g.edges.some((e) => byId.get(e.to).x <= byId.get(e.from).x) ? 40 : 0);
-
-  const edgesSvg = g.edges.map((e) => {
-    const { d, lx, ly } = edgePath(byId.get(e.from), byId.get(e.to));
-    const pathIdx = [...e.paths].join(' ');
-    return `
-      <g data-paths="${pathIdx}">
-        <path class="edge" d="${d}" marker-end="url(#arrow)"/>
-        <text class="edge-label" x="${lx}" y="${ly}" text-anchor="middle">${escapeHtml(e.label || 'related')}</text>
-      </g>`;
-  }).join('');
-
-  const nodesSvg = g.nodes.map((n) => `
-    <g class="node${n.source ? ' source' : ''}" data-paths="${[...n.paths].join(' ')}" transform="translate(${n.x},${n.y})">
-      <title>${escapeHtml(n.content)}${n.entity_type ? ` (${escapeHtml(n.entity_type)})` : ''}</title>
-      <rect width="${n.w}" height="${NODE_H}" rx="9"/>
-      <text x="${n.w / 2}" y="${n.entity_type ? 19 : 27}" text-anchor="middle">${escapeHtml(n.label)}</text>
-      ${n.entity_type ? `<text class="type" x="${n.w / 2}" y="34" text-anchor="middle">${escapeHtml(n.entity_type)}</text>` : ''}
-    </g>`).join('');
-
-  return `
-    <svg class="graph" width="${g.width}" height="${height}" viewBox="0 0 ${g.width} ${height}" role="img" aria-label="Graph of ${plural(g.nodes.length, 'memory node')}">
-      <defs>
-        <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-          <path class="arrow" d="M0,0 L10,5 L0,10 z"/>
-        </marker>
-      </defs>
-      ${edgesSvg}
-      ${nodesSvg}
-    </svg>`;
-}
-
-function renderPathList(paths) {
-  const costs = paths.map((p) => Number(p.total_cost) || 0);
-  const best = Math.min(...costs);
-  return paths.map((p, i) => {
-    const chain = (p.path || []).map((n, j) => {
-      const rel = j > 0 ? `<span class="rel">${escapeHtml(p.edges?.[j - 1]?.relationship || 'related')}</span>` : '';
-      return `${rel}<span class="chip" title="${escapeHtml(n.entity_type || '')}">${escapeHtml(n.content)}</span>`;
-    }).join('');
-    const cost = costs[i];
-    const score = cost > 0 ? Math.max(4, Math.round((best / cost) * 100)) : 100;
-    return `
-      <li class="path" data-path="${i}" tabindex="0">
-        <span class="path-rank">${i + 1}</span>
-        <div class="chain">${chain}</div>
-        <div class="strength" title="Total path cost ${cost.toFixed(4)} (lower is closer)">
-          <div class="strength-bar"><span style="width:${score}%"></span></div>
-          <div class="strength-label"><span>cost</span><span>${cost.toFixed(3)}</span></div>
-        </div>
-      </li>`;
-  }).join('');
-}
-
-function highlightPath(container, index) {
-  container.querySelectorAll('.path').forEach((el) => el.classList.toggle('active', el.dataset.path === String(index)));
-  container.querySelectorAll('[data-paths]').forEach((el) => {
-    const on = index !== null && el.dataset.paths.split(' ').includes(String(index));
-    if (el.classList.contains('node')) el.classList.toggle('hl', on);
-    const edge = el.querySelector('.edge');
-    if (edge) edge.classList.toggle('hl', on);
+function bindPathList(box, paths) {
+  box.querySelectorAll('.path-item').forEach((li) => {
+    const pick = () => {
+      const on = !li.classList.contains('active');
+      box.querySelectorAll('.path-item').forEach((x) => x.classList.remove('active'));
+      if (on) { li.classList.add('active'); highlightPaths([paths[+li.dataset.i]]); }
+      else highlightPaths(paths);
+    };
+    li.addEventListener('click', pick);
+    li.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } });
   });
 }
 
-function renderPaths(query, paths) {
-  if (!paths.length) {
-    return `
-      <div class="placeholder card">
-        <p><strong>No connected memories found for “${escapeHtml(query)}”.</strong></p>
-        <p class="small">Try different wording, or store some related text first.</p>
-      </div>`;
-  }
-  const nodeCount = new Set(paths.flatMap((p) => (p.path || []).map((n) => n.id))).size;
-  return `
-    <section class="card graph-card">
-      <header>
-        <h2 class="card-title">${plural(paths.length, 'path')} · ${plural(nodeCount, 'node')}</h2>
-        <span class="small">Highlighted nodes match your query</span>
-      </header>
-      <div class="graph-wrap">${renderGraph(paths)}</div>
-      <ol class="paths">${renderPathList(paths)}</ol>
-    </section>`;
-}
-
-function initExplore() {
-  const form = $('#explore-form');
-  const input = $('#explore-query');
-  const results = $('#explore-results');
-  const buttons = { retrieve: $('#explore-retrieve'), synthesize: $('#explore-synthesize') };
-
+function initAsk() {
+  const form = $('#ask-form');
+  const out = $('#ask-result');
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const query = input.value.trim();
-    if (!query) return;
+    const q = $('#ask-query').value.trim();
+    if (!q) { $('#ask-query').focus(); return; }
     const mode = e.submitter?.dataset.mode || 'retrieve';
-    const button = buttons[mode];
-    const other = buttons[mode === 'retrieve' ? 'synthesize' : 'retrieve'];
-
-    setBusy(button, true, mode === 'retrieve' ? 'Searching…' : 'Thinking…');
+    const btn = mode === 'retrieve' ? $('#ask-retrieve') : $('#ask-synth');
+    const other = mode === 'retrieve' ? $('#ask-synth') : $('#ask-retrieve');
+    busy(btn, true, mode === 'retrieve' ? 'Searching…' : 'Thinking…');
     other.disabled = true;
-    results.innerHTML = skeletonCard(mode === 'retrieve' ? 5 : 3);
-
+    clearHighlight();
     try {
-      const q = encodeURIComponent(query);
-      if (mode === 'retrieve') {
-        const data = await api(`/memory/retrieve?query=${q}`);
-        results.innerHTML = renderPaths(query, data.paths || []);
-      } else {
-        const data = await api(`/memory/synthesize?query=${q}`);
-        results.innerHTML = `
-          <article class="card insight">
-            <div class="insight-label">Insight</div>
-            <p class="insight-text">${escapeHtml(data.insight || 'No insight returned.')}</p>
-            <p class="insight-meta">Based on ${plural(data.paths_used ?? 0, 'memory path')} for “${escapeHtml(query)}”.</p>
-          </article>`;
+      const data = await api(`/memory/${mode === 'retrieve' ? 'retrieve' : 'synthesize'}?query=${encodeURIComponent(q)}`);
+      const paths = data.paths || [];
+      const insight = mode === 'synthesize'
+        ? `<div class="result-card"><div class="eyebrow">Insight</div><p>${esc(data.insight || 'No insight returned.')}</p><div class="meta">from ${plural(data.paths_used ?? paths.length, 'path')}</div></div>`
+        : '';
+      out.innerHTML = insight + (paths.length
+        ? `<div class="row between small muted"><span>${plural(paths.length, 'path')} · click one to isolate it</span><button type="button" class="btn ghost sm" id="ask-clear">Clear</button></div>${pathListHtml(paths)}`
+        : (mode === 'retrieve' ? `<p class="small muted">No connected memories found for “${esc(q)}”. Try other wording, or store related text first.</p>` : ''));
+      if (paths.length) {
+        bindPathList(out, paths);
+        highlightPaths(paths);
+        $('#ask-clear').onclick = () => { clearHighlight(); out.querySelectorAll('.path-item').forEach((x) => x.classList.remove('active')); };
       }
+      // Retrieval strengthens what it touched, so refresh brightness quietly.
+      loadGraph().then(() => paths.length && highlightPaths(paths));
     } catch (err) {
-      results.innerHTML = errorCard(err);
+      out.innerHTML = errorHtml(err);
     } finally {
-      setBusy(button, false);
+      busy(btn, false);
       other.disabled = false;
     }
   });
-
-  // Hovering or focusing a path highlights it in the graph.
-  const onEnter = (e) => {
-    const row = e.target.closest?.('.path');
-    if (row) highlightPath(results, row.dataset.path);
-  };
-  const onLeave = (e) => {
-    const row = e.target.closest?.('.path');
-    if (row && !row.contains(e.relatedTarget)) highlightPath(results, null);
-  };
-  results.addEventListener('mouseover', onEnter);
-  results.addEventListener('focusin', onEnter);
-  results.addEventListener('mouseout', onLeave);
-  results.addEventListener('focusout', onLeave);
 }
 
-/* ---------- RLM ---------- */
+/* ───────────────────────── Deep query (RLM) ───────────────────────── */
 
-function readCap(id, parse = parseInt) {
-  const raw = $(id).value.trim();
-  if (!raw) return undefined;
-  const n = parse(raw, 10);
-  return Number.isFinite(n) && n > 0 ? n : undefined;
-}
-
-function renderRlmResult(data) {
-  const s = data.stats || {};
-  return `
-    <article class="card insight">
-      <div class="insight-label">Answer</div>
-      <p class="insight-text">${escapeHtml(data.answer || 'No answer returned.')}</p>
-    </article>
-    ${s.capped ? '<div class="notice">A safety limit was reached before the model finished, so this answer may be incomplete. Raise the limits and try again.</div>' : ''}
-    <div class="stats">
-      <div class="stat"><div class="stat-value">${formatNumber(s.subcalls_made)}</div><div class="stat-label">LLM sub-calls</div></div>
-      <div class="stat"><div class="stat-value">${formatNumber(s.recursion_depth_reached)}</div><div class="stat-label">Recursion depth</div></div>
-      <div class="stat"><div class="stat-value">${formatNumber(s.tokens_used)}</div><div class="stat-label">Tokens (est.)</div></div>
-      <div class="stat"><div class="stat-value">${Number(s.elapsed_seconds || 0).toFixed(1)}s</div><div class="stat-label">Elapsed</div></div>
-    </div>`;
-}
-
-function initRlm() {
-  const form = $('#rlm-form');
-  const context = $('#rlm-context');
-  const count = $('#rlm-count');
-  const submit = $('#rlm-submit');
-  const result = $('#rlm-result');
-
-  context.addEventListener('input', () => updateCount(context, count));
-
-  $('#rlm-file').addEventListener('change', async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    context.value = await file.text();
-    updateCount(context, count);
-    toast(`Loaded ${file.name}`);
+function initDeep() {
+  const ctx = $('#deep-context');
+  const count = () => { $('#deep-count').textContent = `${ctx.value.length.toLocaleString()} characters`; };
+  ctx.addEventListener('input', count);
+  $('#deep-file').addEventListener('change', async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    ctx.value = await f.text();
+    count();
+    toast(`Loaded ${f.name}`);
     e.target.value = '';
   });
+  const cap = (id, parse = parseInt) => { const v = parse($(id).value, 10); return Number.isFinite(v) && v > 0 ? v : undefined; };
 
-  form.addEventListener('submit', async (e) => {
+  $('#deep-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const query = $('#rlm-query').value.trim();
-    if (!query) return;
-    if (!context.value.trim()) {
-      toast('Add some context for the model to read.', 'error');
-      context.focus();
-      return;
-    }
-
-    const body = {
-      context: context.value,
-      query,
-      max_recursion_depth: readCap('#cap-depth'),
-      max_total_llm_subcalls: readCap('#cap-subcalls'),
-      max_wall_clock_seconds: readCap('#cap-seconds', parseFloat),
-      max_total_tokens: readCap('#cap-tokens'),
-    };
-
-    setBusy(submit, true, 'Running…');
-    result.innerHTML = skeletonCard(4);
+    const query = $('#deep-query').value.trim();
+    if (!ctx.value.trim()) { toast('Add some context for the model to read.', 'error'); ctx.focus(); return; }
+    if (!query) { $('#deep-query').focus(); return; }
+    const btn = $('#deep-submit');
+    const out = $('#deep-result');
+    busy(btn, true, 'Running…');
+    out.innerHTML = '';
     try {
-      const data = await api('/rlm/query', { method: 'POST', body });
-      result.innerHTML = renderRlmResult(data);
+      const d = await api('/rlm/query', { method: 'POST', json: {
+        context: ctx.value, query,
+        max_recursion_depth: cap('#cap-depth'), max_total_llm_subcalls: cap('#cap-calls'),
+        max_wall_clock_seconds: cap('#cap-secs', parseFloat), max_total_tokens: cap('#cap-tokens'),
+      } });
+      const s = d.stats || {};
+      out.innerHTML = `
+        <div class="result-card violet"><div class="eyebrow">Answer</div><p>${esc(d.answer || 'No answer returned.')}</p></div>
+        ${s.capped ? '<div class="notice">A limit was reached before the model finished, so this answer may be incomplete.</div>' : ''}
+        <div class="stat-grid">
+          <div class="stat"><b>${(s.subcalls_made || 0).toLocaleString()}</b><span>sub-calls</span></div>
+          <div class="stat"><b>${(s.recursion_depth_reached || 0).toLocaleString()}</b><span>depth</span></div>
+          <div class="stat"><b>${(s.tokens_used || 0).toLocaleString()}</b><span>tokens (est.)</span></div>
+          <div class="stat"><b>${(Number(s.elapsed_seconds) || 0).toFixed(1)}s</b><span>elapsed</span></div>
+        </div>`;
     } catch (err) {
-      result.innerHTML = errorCard(err);
+      out.innerHTML = errorHtml(err);
     } finally {
-      setBusy(submit, false);
+      busy(btn, false);
     }
   });
 }
 
-/* ---------- Boot ---------- */
+/* ───────────────────────── Review queue ───────────────────────── */
 
-initTabs();
-initSettings();
-initStore();
-initExplore();
-initRlm();
-startHealthChecks();
+function setReviewCount(n) {
+  $('#stat-review').textContent = n == null ? '–' : n.toLocaleString();
+  const badge = $('#review-count');
+  badge.hidden = !n;
+  badge.textContent = n || '';
+}
+
+async function loadReview() {
+  const list = $('#review-list');
+  let items;
+  try {
+    items = (await api('/review')).items || [];
+  } catch (err) {
+    if (!$('#panel-review').hidden) list.innerHTML = errorHtml(err);
+    return;
+  }
+  setReviewCount(items.length);
+  if (!items.length) {
+    list.innerHTML = '<p class="small muted">All clear. Nothing needs review.</p>';
+    return;
+  }
+  list.innerHTML = items.map((it) => `
+    <div class="review-card" data-id="${esc(it.id)}">
+      <div><div class="name">“${esc(it.content)}”</div>${it.source_mention ? `<div class="src">from: ${esc(it.source_mention)}</div>` : ''}</div>
+      ${it.candidates.length ? `<div class="small muted">Closest matches</div>
+        ${it.candidates.map((c, i) => `<label class="cand"><input type="radio" name="t-${esc(it.id)}" value="${esc(c.id)}" ${i ? '' : 'checked'}>${esc(c.content)} <span class="muted small">${esc(c.entity_type || '')}</span><span class="sim">${c.similarity.toFixed(2)}</span></label>`).join('')}`
+        : '<div class="small muted">No similar entities found.</div>'}
+      <div class="row">
+        ${it.candidates.length ? '<button type="button" class="btn amber" data-act="merge">Merge</button>' : ''}
+        <button type="button" class="btn ghost" data-act="keep">Keep separate</button>
+        <button type="button" class="btn danger" data-act="delete">Delete</button>
+      </div>
+    </div>`).join('');
+
+  list.querySelectorAll('.review-card').forEach((card) => {
+    card.querySelectorAll('[data-act]').forEach((btn) => btn.addEventListener('click', async () => {
+      const action = btn.dataset.act;
+      const id = card.dataset.id;
+      const target = card.querySelector('input[type="radio"]:checked')?.value;
+      if (action === 'delete' && !confirm('Delete this entity and its connections?')) return;
+      busy(btn, true, '…');
+      try {
+        await api(`/review/${encodeURIComponent(id)}`, { method: 'POST', json: { action, target_id: action === 'merge' ? target : undefined } });
+        card.remove();
+        toast(action === 'merge' ? 'Merged.' : action === 'keep' ? 'Kept as a separate entity.' : 'Deleted.');
+        await loadGraph();
+        loadReview();
+      } catch (err) {
+        toast(err.message, 'error');
+        busy(btn, false);
+      }
+    }));
+  });
+}
+
+/* ───────────────────────── Boot ───────────────────────── */
+
+async function boot() {
+  const L = window.EngramLoader;
+  initTabs();
+  initSettings();
+  initStore();
+  initAsk();
+  initDeep();
+  initGraphToolbar();
+  L.progress(15, 'tracing nodes');
+
+  if (typeof cytoscape !== 'function') {
+    L.finish('graph library missing');
+    showOverlay('error', 'The graph library did not load (vendor/cytoscape/cytoscape.min.js).');
+    return;
+  }
+  initCy();
+
+  const ok = await checkHealth();
+  L.progress(40, ok ? 'redrawing connections' : 'API offline');
+  if (!ok) {
+    showOverlay('offline');
+    L.finish('API offline');
+    return;
+  }
+  await loadGraph();
+  L.progress(80, 'applying forgetting curve');
+  await loadReview();
+  L.finish('waking the graph', () => cy.resize());
+}
+
+boot();

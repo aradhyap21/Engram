@@ -6,7 +6,7 @@ graph by an LLM (NVIDIA NIM, `meta/llama-3.1-70b-instruct`), stored in Supabase
 Dijkstra traversal over edges weakened by Ebbinghaus forgetting-curve decay.
 
 ```
-frontend/ (index.html + styles.css + app.js, no build step)
+frontend/ (index.html, styles.css, app.js, loader.js + vendored Cytoscape.js)
    │  HTTP (http://localhost:8000)
    ▼
 backend/main.py ── FastAPI routes, CORS, error mapping
@@ -15,7 +15,7 @@ backend/main.py ── FastAPI routes, CORS, error mapping
    ├── conflict_detection.py    temporal conflict detection for exclusive relations
    ├── graph.py                 Ebbinghaus decay + multi-source Dijkstra
    ├── memory.py                Supabase CRUD with SQLite fallback
-   ├── upload.py                PDF / Word text extraction (not yet routed)
+   ├── upload.py                PDF / Word text extraction (/memory/upload)
    └── rlm/                     Recursive Language Model engine (/rlm/query)
 ```
 
@@ -29,6 +29,10 @@ backend/main.py ── FastAPI routes, CORS, error mapping
   - `POST /memory` `{text}` → `{nodes_stored, edges_stored, node_ids}`
   - `GET /memory/retrieve?query=` → `{query, paths}`
   - `GET /memory/synthesize?query=` → `{query, insight, paths_used}`
+  - `POST /memory/upload` (multipart `file`) → `{filename, chunks, chunks_failed, nodes_stored, edges_stored, node_ids}`
+  - `GET /graph` → `{nodes, edges}` with each edge's `decayed_weight`; read-only (no strengthening)
+  - `GET /review` → `{items}`: nodes with `pending_review`, each with up to 4 similar `candidates`
+  - `POST /review/{id}` `{action: keep|merge|delete, target_id?}`
   - `POST /rlm/query` → see [rlm/query-structure.md](rlm/query-structure.md)
 - Error mapping: `ValueError` → 422, `RuntimeError` → 503, anything else → 500.
 
@@ -57,9 +61,21 @@ backend/main.py ── FastAPI routes, CORS, error mapping
   Side effects: source nodes get `strength += 0.1` and `access_count += 1`;
   decayed edge weights are persisted.
 
+### Uploads
+`/memory/upload` extracts text with `upload.py` (PyMuPDF for PDF, python-docx for Word),
+splits it into ~3,000-character chunks on sentence boundaries, and runs the normal
+ingestion pipeline on each chunk. Chunks whose extraction fails are counted and skipped.
+
+### Review queue
+Entities resolved as `NEEDS_REVIEW` are stored with `pending_review = true`.
+`/review` lists them with their closest existing nodes by embedding similarity.
+`keep` clears the flag; `merge` re-points the node's edges to the target, adds its
+name and aliases to the target's aliases and deletes it (edges between the two are
+dropped); `delete` removes the node and its edges.
+
 ### `memory.py` — data layer
 - supabase-py client for all reads and writes.
-- On network errors it falls back to a local SQLite file (`backend/memorymesh.db`, gitignored).
+- On network errors it falls back to a local SQLite file (`backend/memorymesh.db`, gitignored), opened in WAL mode so the UI's overlapping requests don't fail with "database is locked".
 - Embeddings are stored as JSON; similarity search runs in Python.
 
 ### `rlm/` — Recursive Language Model engine
