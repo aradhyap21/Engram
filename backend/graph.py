@@ -211,6 +211,84 @@ def active_edges(edges: list[dict]) -> list[dict]:
     return [e for e in edges if _is_active(e, now)]
 
 
+# ---------------------------------------------------------------------------
+# Superseded facts
+#
+# Some relations hold one value at a time: a person lives in one place, has
+# one employer. When two such facts about the same entity are both still
+# active (conflict detection may not have caught them, or the older one was
+# stored as a past-tense relation such as lived_in), the one that became true
+# later is current and the other is history. History stays retrievable but is
+# ranked lower. Cumulative facts ("discovered", "led_to") are never affected:
+# an 1898 discovery is still true and keeps its score.
+# ---------------------------------------------------------------------------
+
+#: Relation → family. Relations in one family compete for "current value".
+SINGLE_VALUE_FAMILIES: dict[str, str] = {
+    "lives_in": "residence", "lived_in": "residence",
+    "current_employer": "employer", "works_at": "employer", "worked_at": "employer",
+    "job_title": "job_title", "had_job_title": "job_title",
+    "married_to": "spouse", "was_married_to": "spouse",
+    "marital_status": "marital_status",
+}
+#: Relations that say the fact has ended.
+PAST_FORMS = frozenset({"lived_in", "worked_at", "had_job_title", "was_married_to"})
+#: Weight multiplier for a superseded fact: about +0.69 path cost.
+SUPERSEDED_FACTOR = 0.5
+
+
+def _parse_time(raw: object) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def _replaces(newer: dict, older: dict) -> bool:
+    """True if *newer* is the current value and *older* is history."""
+    t_new, t_old = _parse_time(newer.get("valid_at")), _parse_time(older.get("valid_at"))
+    if t_new and t_old:
+        return t_new > t_old
+    # Without two dates, only the tense can tell: a present fact replaces a past one.
+    return newer.get("relationship") not in PAST_FORMS and older.get("relationship") in PAST_FORMS
+
+
+def mark_superseded(edges: list[dict]) -> list[dict]:
+    """
+    Copy *edges*, adding ``superseded`` (bool) to each, and multiply the
+    ``decayed_weight`` of superseded edges by SUPERSEDED_FACTOR.
+
+    An edge is superseded when another edge from the same source node in the
+    same single-value family (see SINGLE_VALUE_FAMILIES) replaces it: it has a
+    later ``valid_at``, or, when the two cannot be compared by date, it is a
+    present-tense relation and this one is past tense.
+    """
+    by_family: dict[tuple, list[dict]] = {}
+    for e in edges:
+        family = SINGLE_VALUE_FAMILIES.get(e.get("relationship") or "")
+        if family:
+            by_family.setdefault((e["from_id"], family), []).append(e)
+
+    superseded_ids = {
+        e["id"]
+        for group in by_family.values() if len(group) > 1
+        for e in group
+        if any(other is not e and _replaces(other, e) for other in group)
+    }
+
+    out = []
+    for e in edges:
+        if e["id"] in superseded_ids:
+            out.append({**e, "superseded": True,
+                        "decayed_weight": e["decayed_weight"] * SUPERSEDED_FACTOR})
+        else:
+            out.append({**e, "superseded": False})
+    return out
+
+
 def build_retrieval_adjacency(nodes: list[dict], edges: list[dict]) -> dict:
     """
     Adjacency list for retrieval, traversable in both directions.
@@ -334,6 +412,10 @@ def _build_path_dict(
             "relationship": edge.get("relationship"),
             "decayed_weight": edge["decayed_weight"],
             "direction": direction,
+            # Dates let /memory/synthesize tell current facts from history.
+            "valid_at": edge.get("valid_at"),
+            "invalid_at": edge.get("invalid_at"),
+            "superseded": edge.get("superseded", False),
         })
 
     return {
@@ -356,7 +438,9 @@ def top_paths(
     Orchestration facade: filter → decay → build → Dijkstra → rank.
 
     1. Drop edges invalidated by conflict detection.
-    2. Apply Ebbinghaus decay to the remaining edges.
+    2. Apply Ebbinghaus decay to the remaining edges, then down-weight facts
+       that a later fact of the same single-value kind has replaced
+       (``mark_superseded``: lived_in Boston 2021 vs lives_in Seattle 2024).
     3. Build a bidirectional adjacency with ``-ln(weight)`` costs.
     4. Start from *source_ids*, or from nodes whose name/alias matches
        *query_entities* when no ids are given.
@@ -382,7 +466,7 @@ def top_paths(
     if not source_ids:
         return []
 
-    decayed = apply_decay(live, nodes)
+    decayed = mark_superseded(apply_decay(live, nodes))
     adjacency = build_retrieval_adjacency(nodes, decayed)
     _persist_source_strengths(source_ids, node_lookup, memory_module)
     result = dijkstra(adjacency, source_ids)

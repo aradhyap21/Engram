@@ -232,6 +232,9 @@ _SYNTHESIS_PROMPT = """\
 You are a knowledge synthesis assistant. Based on the memory paths below, \
 provide a concise insight that connects non-obvious relationships and answers \
 the query. Speak directly and do not repeat the raw path data.
+Each edge's "valid_at" is when that fact became true. An edge with "superseded": true \
+has been replaced by a later fact of the same kind (a newer home or employer): treat it \
+as history, not as the current state.
 
 Query: {query}
 

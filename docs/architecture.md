@@ -82,6 +82,12 @@ backend/main.py ── FastAPI routes, CORS, error mapping
 3. **Decay.** `decayed_weight = weight · exp(-days_elapsed / S)`, `S` = the source
    node's strength (≥ 0.001). Decay is recomputed from `weight` and `created_at`
    every time and never written back, so it cannot compound.
+   **Superseded facts** are then halved: for relations that hold one value at a
+   time (home, employer, job title, spouse; `graph.SINGLE_VALUE_FAMILIES`), an edge
+   is superseded when another edge from the same node in the same family has a
+   later `valid_at` (or, without two dates, is present tense where this one is past
+   tense). So `lived_in Boston (2021)` ranks below `lives_in Seattle (2024)` even if
+   it was stored later. Cumulative facts (`discovered`, `led_to`) are never affected.
 4. **Rank.** Each hop costs `-ln(decayed_weight) + 0.05`, so a path's cost is
    `-ln(product of its weights)` plus a small per-hop penalty: the best path is the
    one whose links are all strongly remembered, and shorter wins ties. Edges can be
@@ -89,8 +95,9 @@ backend/main.py ── FastAPI routes, CORS, error mapping
 5. **Reinforce.** Source nodes get `strength += 0.1` and `access_count += 1`.
 
 Each path is `{path: [nodes], edges: [{id, from_id, to_id, relationship,
-decayed_weight, direction}], total_cost, score}`; `direction` is `forward` or
-`backward`.
+decayed_weight, direction, valid_at, invalid_at, superseded}], total_cost, score}`;
+`direction` is `forward` or `backward`. `/memory/synthesize` sees the dates and the
+`superseded` flag, so it answers "now" questions from current facts.
 
 ### Uploads
 `/memory/upload` extracts text with `upload.py` (PyMuPDF for PDF, python-docx for Word),

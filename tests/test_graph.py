@@ -94,7 +94,9 @@ from backend.graph import (  # noqa: E402
     apply_decay,
     build_adjacency,
     dijkstra,
+    SUPERSEDED_FACTOR,
     edge_cost,
+    mark_superseded,
     match_source_nodes,
     top_paths,
 )
@@ -534,3 +536,87 @@ class TestSourceMatching:
 
     def test_empty_queries(self):
         assert self._match("", "  ") == []
+
+
+# ===========================================================================
+# Superseded single-value facts (valid_at-aware ranking)
+# ===========================================================================
+
+
+def _dated(id_, from_id, to_id, relationship, valid_at=None, days_ago=0.0):
+    e = _edge(id_, from_id, to_id, days_ago=days_ago, relationship=relationship)
+    e["valid_at"] = valid_at
+    e["decayed_weight"] = 1.0
+    return e
+
+
+def _flags(edges):
+    return {e["id"]: e["superseded"] for e in mark_superseded(edges)}
+
+
+class TestSupersededFacts:
+    def test_newer_home_outranks_older_one_even_if_stored_later(self):
+        """Boston (2021) was stored after Seattle (2024): Seattle must still rank first."""
+        nodes = [_node("s", content="Sarah Chen"), _node("sea", content="Seattle"), _node("bos", content="Boston")]
+        edges = [
+            {**_edge("e1", "s", "sea", days_ago=0.01, relationship="lives_in"), "valid_at": "2024-03-01T00:00:00+00:00"},
+            {**_edge("e2", "s", "bos", days_ago=0.0, relationship="lived_in"), "valid_at": "2021-01-01T00:00:00+00:00"},
+        ]
+        paths = _run(nodes, edges, ["Sarah Chen"])
+        assert _ends(paths) == ["Seattle", "Boston"]
+        boston = paths[1]["edges"][0]
+        assert boston["superseded"] is True and boston["valid_at"].startswith("2021")
+        assert paths[0]["edges"][0]["superseded"] is False
+
+    def test_superseded_weight_is_scaled(self):
+        out = {e["id"]: e for e in mark_superseded([
+            _dated("new", "s", "a", "lives_in", "2024-03-01"),
+            _dated("old", "s", "b", "lives_in", "2021-01-01"),
+        ])}
+        assert out["old"]["decayed_weight"] == pytest.approx(SUPERSEDED_FACTOR)
+        assert out["new"]["decayed_weight"] == pytest.approx(1.0)
+
+    def test_dates_beat_tense(self):
+        """A later past-tense fact replaces an earlier present-tense one."""
+        assert _flags([
+            _dated("a", "s", "x", "lives_in", "2015-01-01"),
+            _dated("b", "s", "y", "lived_in", "2020-01-01"),
+        ]) == {"a": True, "b": False}
+
+    def test_tense_decides_when_dates_are_missing(self):
+        assert _flags([
+            _dated("now", "s", "x", "lives_in"),
+            _dated("then", "s", "y", "lived_in", "2010-01-01"),
+        ]) == {"now": False, "then": True}
+
+    def test_employer_family_spans_current_and_past(self):
+        assert _flags([
+            _dated("cur", "s", "x", "current_employer", "2023-01-01"),
+            _dated("old", "s", "y", "worked_at", "2018-01-01"),
+        ]) == {"cur": False, "old": True}
+
+    def test_cumulative_facts_are_never_superseded(self):
+        """An 1898 discovery is still true: newer discoveries must not bury it."""
+        assert _flags([
+            _dated("a", "s", "x", "discovered", "1898-01-01"),
+            _dated("b", "s", "y", "discovered", "1911-01-01"),
+        ]) == {"a": False, "b": False}
+
+    def test_different_people_do_not_compete(self):
+        assert _flags([
+            _dated("a", "p1", "x", "lives_in", "2024-01-01"),
+            _dated("b", "p2", "y", "lives_in", "2010-01-01"),
+        ]) == {"a": False, "b": False}
+
+    def test_same_date_or_no_dates_supersede_nothing(self):
+        assert _flags([
+            _dated("a", "s", "x", "lives_in", "2024-01-01"),
+            _dated("b", "s", "y", "lives_in", "2024-01-01"),
+            _dated("c", "s", "z", "job_title"),
+            _dated("d", "s", "w", "job_title"),
+        ]) == {"a": False, "b": False, "c": False, "d": False}
+
+    def test_input_is_not_mutated(self):
+        edges = [_dated("a", "s", "x", "lives_in", "2024-01-01"), _dated("b", "s", "y", "lived_in", "2020-01-01")]
+        mark_superseded(edges)
+        assert "superseded" not in edges[1] and edges[1]["decayed_weight"] == 1.0
