@@ -57,7 +57,6 @@ Engram/
 │   ├── architecture.md          # Design & module reference
 │   ├── rlm/                     # RLM query format & security notes
 │   └── reports/                 # Code-quality metrics report
-├── scripts/                     # Developer tooling (radon report)
 ├── .env.example                 # Environment variable template
 ├── pyproject.toml               # Package metadata & tool config
 ├── LICENSE
