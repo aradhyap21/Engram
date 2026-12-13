@@ -181,7 +181,7 @@ def _upsert_entities(entities: list[str], context: str) -> list[dict]:
         # 1. Generate embedding
         try:
             emb = ai.extract_embedding(entity)
-        except Exception as e:
+        except Exception:
             # Fallback to standard upsert if embedding fails
             node = memory.upsert_node(entity, "entity")
             stored.append(node)
@@ -195,7 +195,7 @@ def _upsert_entities(entities: list[str], context: str) -> list[dict]:
             if isinstance(aliases_raw, str):
                 try:
                     aliases_list = json.loads(aliases_raw)
-                except:
+                except (json.JSONDecodeError, TypeError):
                     aliases_list = []
             else:
                 aliases_list = aliases_raw or []

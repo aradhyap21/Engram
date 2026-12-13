@@ -1,13 +1,11 @@
 import os
-import sqlite3
-import json
 from dotenv import load_dotenv
 
 # load env manually
 load_dotenv()
 
 from backend.main import store_memory, MemoryRequest
-from backend.memory import DB_FILE, _init_local_db, get_all_nodes, get_all_edges
+from backend.memory import DB_FILE, _init_local_db, get_all_nodes
 
 def main():
     # Setup test by clearing the local db

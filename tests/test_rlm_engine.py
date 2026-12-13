@@ -6,7 +6,9 @@ from backend.main import app
 
 client = TestClient(app)
 
+@pytest.mark.integration
 def test_capability_needle_in_haystack():
+    """Calls the real NVIDIA NIM API. Run with: pytest -m integration (needs NVIDIA_API_KEY)."""
     # Construct a massive input (1 million chars)
     haystack_chunk = "The weather is nice today. " * 5000
     needle = "SECRET_CODE_994827 is the password."
@@ -14,7 +16,6 @@ def test_capability_needle_in_haystack():
     
     query = "Find the password that looks like SECRET_CODE_XXXXXX. Use a python script to search the CONTEXT_DATA using regex."
     
-    start = time.time()
     response = client.post("/rlm/query", json={
         "context": haystack,
         "query": query
