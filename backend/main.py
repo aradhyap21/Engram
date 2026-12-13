@@ -4,8 +4,8 @@ Engram — FastAPI application entry point.
 Mounts CORS middleware, loads environment variables, and registers
 all HTTP route handlers for memory storage, retrieval, and synthesis.
 
-Run from the memorymesh/ directory:
-    uvicorn main:app --reload
+Run from the repository root:
+    uvicorn backend.main:app --reload
 """
 
 import os

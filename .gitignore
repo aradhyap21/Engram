@@ -47,7 +47,7 @@ coverage.xml
 *.log
 
 # --- IDEs & Editors ---
-.vscode/settings.json
+.vscode/
 .idea/
 *.swp
 *.swo
@@ -73,3 +73,8 @@ radon_report.md
 radon_reports/
 memorymesh.egg-info/
 engram.egg-info/
+
+# --- One-off probe / scratch scripts ---
+check_sim.py
+test_nim_tools.py
+test_nim_embed.py

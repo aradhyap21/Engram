@@ -1,12 +1,12 @@
 # generate_radon_report.ps1
 # Regenerates radon report with Cyclomatic Complexity, Raw Metrics, and Halstead Metrics.
-# Usage: .\generate_radon_report.ps1 [-OutFile <filename>]
+# Usage (from repo root): .\scripts\generate_radon_report.ps1 [-OutFile <filename>]
 
 param (
     [string]$OutFile = "radon_report.txt"
 )
 
-$target  = "memorymesh"
+$target  = "backend"
 
 Write-Host "Generating radon report for '$target'..." -ForegroundColor Cyan
 

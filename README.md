@@ -2,50 +2,93 @@
 
 AI-powered memory engine that stores knowledge as a causal graph and retrieves it using Ebbinghaus forgetting-curve decay.
 
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.110%2B-009688)
+![License](https://img.shields.io/badge/license-MIT-green)
+
 ## Overview
 
-Engram transforms plain-text input into a structured knowledge graph. It uses an LLM to extract entities and relationships, persists them in PostgreSQL (via Supabase), and retrieves connected information through Dijkstra pathfinding with exponential decay weighting.
+Engram turns plain text into a structured knowledge graph. An LLM (NVIDIA NIM) extracts entities and relationships, which are resolved against existing knowledge, checked for temporal conflicts, and persisted in PostgreSQL (Supabase) with a local SQLite fallback. Retrieval runs Dijkstra over edges whose weights fade over time following the Ebbinghaus forgetting curve, and an LLM can synthesize insights from the resulting paths.
+
+## Features
+
+- **Entity extraction** — LLM-powered extraction of entities and relationships from text
+- **Entity resolution** — embedding search + LLM scoring with `MERGE` / `CREATE_NEW` / `RELATED_SUBENTITY` / `NEEDS_REVIEW` outcomes, so no silent duplicates
+- **Temporal conflict detection** — exclusive facts (e.g. `lives_in`, `current_employer`) invalidate older edges instead of overwriting them
+- **Decay-aware retrieval** — Ebbinghaus decay (`R = e^(-t/S)`) weakens edges over time; frequently retrieved memories grow stronger
+- **Causal paths** — pure-Python multi-source Dijkstra finds the most relevant paths
+- **Insight synthesis** — LLM generates non-obvious insights from retrieved paths
+- **Recursive Language Model (RLM)** — answer questions over long context by letting an LLM write code and recurse on slices of the data
 
 ## Architecture
 
 ```
 Browser (frontend/)
-    └── HTTP API calls to FastAPI
-        └── backend/main.py (FastAPI routes, CORS, error handling)
-            ├── ai.py          (NVIDIA NIM — extraction, embeddings)
-            ├── graph.py       (Dijkstra + Ebbinghaus decay)
-            ├── memory.py      (Supabase / SQLite CRUD)
-            ├── entity_resolution_v2.py  (multi-candidate entity resolution)
-            └── upload.py      (PDF/PPT/TXT/DOC parsing)
+    └── HTTP → FastAPI (backend/main.py)
+            ├── ai.py                    NVIDIA NIM — extraction, embeddings, synthesis
+            ├── entity_resolution_v2.py  multi-candidate entity resolution
+            ├── conflict_detection.py    temporal conflict detection
+            ├── graph.py                 Dijkstra + Ebbinghaus decay
+            ├── memory.py                Supabase / SQLite data layer
+            ├── upload.py                PDF / Word text extraction
+            └── rlm/                     Recursive Language Model engine
 ```
 
-## Features
+See [docs/architecture.md](docs/architecture.md) for details.
 
-- **Entity Extraction**: LLM-powered extraction of entities and relationships from text
-- **Entity Resolution**: Multi-candidate resolution with MERGE / CREATE_NEW / RELATED_SUBENTITY / NEEDS_REVIEW outcomes — no silent duplicates
-- **Graph Storage**: Nodes and edges stored in PostgreSQL (Supabase) with SQLite local fallback
-- **Decay-Aware Retrieval**: Ebbinghaus exponential decay (`R = e^(-t/S)`) reduces edge weights over time
-- **Shortest Path**: Dijkstra algorithm finds the most relevant causal paths
-- **Insight Synthesis**: LLM generates non-obvious insights from retrieved paths
+## Project Structure
 
-## Installation
+```
+Engram/
+├── backend/                     # FastAPI application (Python package)
+│   ├── main.py                  # App entry point & routes
+│   ├── ai.py                    # NVIDIA NIM client
+│   ├── entity_resolution_v2.py  # Entity resolution
+│   ├── conflict_detection.py    # Temporal conflict detection
+│   ├── graph.py                 # Decay + Dijkstra engine
+│   ├── memory.py                # Data layer
+│   ├── upload.py                # Document parsing
+│   ├── schema.sql               # Database schema
+│   └── rlm/                     # Recursive Language Model engine & routes
+├── frontend/                    # Static UI (index.html, about.html)
+├── tests/                       # Unit tests (pytest)
+│   └── integration/             # Manual end-to-end scripts (need NVIDIA_API_KEY)
+├── docs/
+│   ├── architecture.md          # Design & module reference
+│   ├── rlm/                     # RLM query format & security notes
+│   └── reports/                 # Code-quality metrics report
+├── scripts/                     # Developer tooling (radon report)
+├── .env.example                 # Environment variable template
+├── pyproject.toml               # Package metadata & tool config
+├── LICENSE
+└── README.md
+```
+
+## Getting Started
+
+### Prerequisites
+
+- Python 3.10+
+- A [Supabase](https://supabase.com) project
+- An [NVIDIA NIM](https://build.nvidia.com) API key
+
+### Installation
 
 ```bash
-# Clone the repository
 git clone https://github.com/aradhyap21/Engram.git
 cd Engram
-
-# Create virtual environment
 python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-
-# Install dependencies
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 ```
 
-## Configuration
+### Configuration
 
-Create a `.env` file in the project root:
+Copy the template and fill in your values:
+
+```bash
+cp .env.example .env
+```
 
 ```env
 SUPABASE_URL=https://your-project.supabase.co
@@ -53,55 +96,27 @@ SUPABASE_KEY=your-anon-key
 NVIDIA_API_KEY=your-nim-api-key
 ```
 
-## Database Setup
+### Database
 
-Run the schema SQL in your Supabase SQL editor:
+Run [`backend/schema.sql`](backend/schema.sql) in the Supabase SQL editor.
 
-```sql
--- Enable UUID extension
-create extension if not exists "uuid-ossp";
-
--- Nodes table
-create table public.nodes (
-    id uuid default uuid_generate_v4() primary key,
-    content text not null,
-    entity_type text,
-    strength float default 1.0,
-    access_count int default 0,
-    created_at timestamp with time zone default timezone('utc'::text, now())
-);
-
--- Edges table
-create table public.edges (
-    id uuid default uuid_generate_v4() primary key,
-    from_id uuid references public.nodes(id),
-    to_id uuid references public.nodes(id),
-    relationship text,
-    weight float default 1.0,
-    created_at timestamp with time zone default timezone('utc'::text, now())
-);
-
--- Indexes for performance
-create index on public.nodes (content);
-create index on public.edges (from_id);
-create index on public.edges (to_id);
-```
-
-## Usage
+### Run
 
 ```bash
-# Start the server (from the project root)
 uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-### API Endpoints
+Then open `frontend/index.html` in a browser. Interactive API docs are available at `http://localhost:8000/docs`.
+
+## API
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/health` | GET | Liveness probe - returns `{"status": "ok"}` |
+| `/health` | GET | Liveness probe — returns `{"status": "ok"}` |
 | `/memory` | POST | Store text as graph nodes and edges |
-| `/memory/retrieve` | GET | Find top-5 causal paths for query |
-| `/memory/synthesize` | GET | Generate insight from retrieved paths |
+| `/memory/retrieve?query=` | GET | Top-5 causal paths for a query |
+| `/memory/synthesize?query=` | GET | LLM insight from retrieved paths |
+| `/rlm/query` | POST | Recursive Language Model query over supplied context ([format](docs/rlm/query-structure.md)) |
 
 ### Example
 
@@ -112,63 +127,30 @@ curl -X POST http://localhost:8000/memory \
   -d '{"text": "The Industrial Revolution caused urbanization and led to the invention of the steam engine by James Watt."}'
 
 # Retrieve related paths
-curl http://localhost:8000/memory/retrieve?query=steam%20engine
+curl "http://localhost:8000/memory/retrieve?query=steam%20engine"
 
 # Synthesize an insight
-curl http://localhost:8000/memory/synthesize?query=urbanization
+curl "http://localhost:8000/memory/synthesize?query=urbanization"
 ```
 
 ## Testing
 
 ```bash
-# Run all tests
-pytest
-
-# Run with coverage
-pytest --cov=backend
-
-# Run integration test (requires NVIDIA_API_KEY)
-python -m tests.test_resolution
+pytest                    # unit tests
+pytest --cov=backend      # with coverage (requires pytest-cov)
 ```
 
-## Project Structure
+Integration scripts call the real NVIDIA API and use the local SQLite fallback:
 
+```bash
+python -m tests.integration.run_entity_resolution
+python -m tests.integration.run_conflict_detection
 ```
-Engram/
-├── backend/                    # Python FastAPI package
-│   ├── __init__.py
-│   ├── main.py                 # FastAPI application & routes
-│   ├── ai.py                   # NVIDIA NIM (extraction + embeddings)
-│   ├── graph.py                # Dijkstra + Ebbinghaus decay engine
-│   ├── memory.py               # Supabase / SQLite data layer
-│   ├── entity_resolution_v2.py # Multi-candidate entity resolution
-│   ├── upload.py               # Document parsing (PDF/PPT/TXT/DOC)
-│   ├── schema.sql              # Database schema
-│   ├── .env.example            # Environment variable template
-│   └── .gitignore
-│
-├── frontend/                   # Static UI
-│   ├── index.html
-│   ├── about.html
-│   └── img_*.png
-│
-├── tests/                      # All test files
-│   ├── __init__.py
-│   ├── test_ai.py
-│   ├── test_graph.py
-│   ├── test_memory.py
-│   ├── test_routes.py
-│   └── test_resolution.py      # Entity resolution integration test
-│
-├── docs/
-│   └── context.md              # Developer context & design notes
-│
-├── .env                        # Local secrets (gitignored)
-├── .gitignore
-├── pyproject.toml
-└── README.md
-```
+
+## Security
+
+The RLM endpoint executes LLM-generated Python in a subprocess. The sandbox is defense-in-depth only and is **not** safe for untrusted input in production — see [docs/rlm/security.md](docs/rlm/security.md).
 
 ## License
 
-MIT License
+Released under the [MIT License](LICENSE).

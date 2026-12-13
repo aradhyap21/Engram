@@ -10,9 +10,9 @@ readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 authors = [
-    {name = "MemoryMesh Team", email = "team@memorymesh.ai"}
+    {name = "Engram contributors"}
 ]
-keywords = ["memory", "graph", "ai", "nlp", "dag", "knowledge-graph"]
+keywords = ["memory", "graph", "ai", "nlp", "knowledge-graph", "llm"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -29,6 +29,9 @@ dependencies = [
     "supabase>=2.0.0",
     "openai>=1.0.0",
     "python-dotenv>=1.0.0",
+    "pydantic>=2.0",
+    "pymupdf>=1.23",
+    "python-docx>=1.0",
 ]
 
 [project.optional-dependencies]
@@ -42,8 +45,8 @@ dev = [
     "radon>=6.0",
 ]
 
-[project.scripts]
-engram = "backend.main:app"
+[project.urls]
+Repository = "https://github.com/aradhyap21/Engram"
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -66,3 +69,4 @@ warn_unused_configs = true
 asyncio_mode = "auto"
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+
