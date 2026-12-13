@@ -6,7 +6,7 @@ graph by an LLM (NVIDIA NIM, `meta/llama-3.1-70b-instruct`), stored in Supabase
 Dijkstra traversal over edges weakened by Ebbinghaus forgetting-curve decay.
 
 ```
-frontend/ (static HTML + vanilla JS)
+frontend/ (index.html + styles.css + app.js, no build step)
    │  HTTP (http://localhost:8000)
    ▼
 backend/main.py ── FastAPI routes, CORS, error mapping

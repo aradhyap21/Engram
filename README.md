@@ -50,7 +50,7 @@ Engram/
 │   ├── upload.py                # Document parsing
 │   ├── schema.sql               # Database schema
 │   └── rlm/                     # Recursive Language Model engine & routes
-├── frontend/                    # Static UI (index.html, about.html)
+├── frontend/                    # Web UI (index.html, styles.css, app.js — no build step)
 ├── tests/                       # Unit tests (pytest)
 │   └── integration/             # Manual end-to-end scripts (need NVIDIA_API_KEY)
 ├── docs/
@@ -107,6 +107,16 @@ uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
 Then open `frontend/index.html` in a browser. Interactive API docs are available at `http://localhost:8000/docs`.
+
+### Web UI
+
+The frontend is plain HTML, CSS and JavaScript with no build step:
+
+- **Store** — save text as memory and see how many nodes and edges were created
+- **Explore** — find causal paths (drawn as an interactive graph) or synthesize an insight
+- **Deep query** — run an RLM query over a long document, with adjustable limits
+
+The status pill in the top bar shows whether the API is reachable; click it to change the API address (default `http://localhost:8000`).
 
 ## API
 
