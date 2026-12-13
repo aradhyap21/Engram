@@ -15,10 +15,12 @@ from openai import OpenAI
 from pydantic import BaseModel, Field, model_validator
 from dotenv import load_dotenv
 
+from .models import CHAT_EXTRA_BODY, CHAT_MODEL
+
 load_dotenv()
 
 NVIDIA_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
-DEFAULT_MODEL = "meta/llama-3.1-70b-instruct"
+DEFAULT_MODEL = CHAT_MODEL
 
 # Thresholds - tune these against your own eval set once you have one.
 # Starting values below are deliberately conservative (biased toward
@@ -272,6 +274,7 @@ def _score_candidates_via_llm(
             model=model,
             messages=messages,
             tools=[tool],
+            extra_body=CHAT_EXTRA_BODY,
             tool_choice={"type": "function", "function": {"name": "record_candidate_scores"}},
         )
         message = response.choices[0].message

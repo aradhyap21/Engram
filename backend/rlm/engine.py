@@ -23,6 +23,7 @@ import threading
 import time
 from pydantic import BaseModel
 from backend.ai import client
+from backend.models import CHAT_EXTRA_BODY, CHAT_MODEL
 
 
 # ---------------------------------------------------------------------------
@@ -141,6 +142,11 @@ SANDBOX_MAX_OPEN_FILES = 32
 SANDBOX_MAX_OUTPUT_CHARS = 100_000
 
 _IS_POSIX = os.name == "posix"
+
+# In a Windows venv, sys.executable is a launcher that starts the real
+# interpreter as a second process, which _kill_tree cannot reach. Run the
+# base interpreter directly; the sandbox needs only the standard library.
+_SANDBOX_PYTHON = getattr(sys, "_base_executable", None) or sys.executable
 _netns_prefix: list[str] | None = None
 
 
@@ -310,10 +316,11 @@ class RLMEngine:
 
         try:
             resp = client.chat.completions.create(
-                model="meta/llama-3.1-70b-instruct",
+                model=CHAT_MODEL,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.1,
                 max_tokens=1024,
+                extra_body=CHAT_EXTRA_BODY,
             )
             ans = resp.choices[0].message.content or ""
             self.stats.tokens_used += self._estimate_tokens(ans)
@@ -333,10 +340,12 @@ class RLMEngine:
         """
         cpu_seconds = int(self.config.max_wall_clock_seconds) + 1
         full_script = _resource_limits_header(cpu_seconds) + _SANDBOX_BOOTSTRAP + code
-        workdir = tempfile.TemporaryDirectory(prefix="engram-rlm-")
+        # ignore_cleanup_errors: on Windows a killed child can hold the
+        # directory open for a moment after wait() returns.
+        workdir = tempfile.TemporaryDirectory(prefix="engram-rlm-", ignore_cleanup_errors=True)
 
         proc = subprocess.Popen(
-            [*network_isolation_prefix(), sys.executable, "-I", "-c", full_script],
+            [*network_isolation_prefix(), _SANDBOX_PYTHON, "-I", "-c", full_script],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -456,10 +465,11 @@ class RLMEngine:
         while not self._check_caps():
             try:
                 resp = client.chat.completions.create(
-                    model="meta/llama-3.1-70b-instruct",
+                    model=CHAT_MODEL,
                     messages=messages,
                     temperature=0.1,
                     max_tokens=1024,
+                    extra_body=CHAT_EXTRA_BODY,
                 )
                 content = resp.choices[0].message.content or ""
                 self.stats.tokens_used += self._estimate_tokens(content)

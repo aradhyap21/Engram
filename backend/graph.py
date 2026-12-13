@@ -211,6 +211,174 @@ def active_edges(edges: list[dict]) -> list[dict]:
     return [e for e in edges if _is_active(e, now)]
 
 
+# ---------------------------------------------------------------------------
+# Superseded facts
+#
+# Some relations hold one value at a time: a person lives in one place, has
+# one employer. When two such facts about the same entity are both still
+# active (conflict detection may not have caught them, or the older one was
+# stored as a past-tense relation such as lived_in), the one that became true
+# later is current and the other is history. History stays retrievable but is
+# ranked lower. Cumulative facts ("discovered", "led_to") are never affected:
+# an 1898 discovery is still true and keeps its score.
+# ---------------------------------------------------------------------------
+
+#: Relation → family. Relations in one family compete for "current value".
+SINGLE_VALUE_FAMILIES: dict[str, str] = {
+    "lives_in": "residence", "lived_in": "residence",
+    "current_employer": "employer", "works_at": "employer", "worked_at": "employer",
+    "job_title": "job_title", "had_job_title": "job_title",
+    "married_to": "spouse", "was_married_to": "spouse",
+    "marital_status": "marital_status",
+}
+#: Relations that say the fact has ended.
+PAST_FORMS = frozenset({"lived_in", "worked_at", "had_job_title", "was_married_to"})
+#: Weight multiplier for a superseded fact: about +0.69 path cost.
+SUPERSEDED_FACTOR = 0.5
+
+
+def _parse_time(raw: object) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def _replaces(newer: dict, older: dict) -> bool:
+    """True if *newer* is the current value and *older* is history."""
+    t_new, t_old = _parse_time(newer.get("valid_at")), _parse_time(older.get("valid_at"))
+    if t_new and t_old:
+        return t_new > t_old
+    # Without two dates, only the tense can tell: a present fact replaces a past one.
+    return newer.get("relationship") not in PAST_FORMS and older.get("relationship") in PAST_FORMS
+
+
+def mark_superseded(edges: list[dict]) -> list[dict]:
+    """
+    Copy *edges*, adding ``superseded`` (bool) to each, and multiply the
+    ``decayed_weight`` of superseded edges by SUPERSEDED_FACTOR.
+
+    An edge is superseded when another edge from the same source node in the
+    same single-value family (see SINGLE_VALUE_FAMILIES) replaces it: it has a
+    later ``valid_at``, or, when the two cannot be compared by date, it is a
+    present-tense relation and this one is past tense.
+    """
+    by_family: dict[tuple, list[dict]] = {}
+    for e in edges:
+        family = SINGLE_VALUE_FAMILIES.get(e.get("relationship") or "")
+        if family:
+            by_family.setdefault((e["from_id"], family), []).append(e)
+
+    superseded_ids = {
+        e["id"]
+        for group in by_family.values() if len(group) > 1
+        for e in group
+        if any(other is not e and _replaces(other, e) for other in group)
+    }
+
+    out = []
+    for e in edges:
+        if e["id"] in superseded_ids:
+            out.append({**e, "superseded": True,
+                        "decayed_weight": e["decayed_weight"] * SUPERSEDED_FACTOR})
+        else:
+            out.append({**e, "superseded": False})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Question ↔ relation matching
+#
+# Retrieval starts from the entities in the question, so every fact about
+# "Sarah Chen" is reachable; the question's wording says which of them it is
+# about. "Where does Sarah Chen live?" is about lives_in, not job_title. Words
+# are reduced to rough stems and grouped into concepts so that "live",
+# "lives", "living", "home" and "resides" all match lives_in / lived_in.
+# Deterministic and free: no model call per query.
+# ---------------------------------------------------------------------------
+
+#: Words too common to mean anything on either side.
+_STOPWORDS = frozenset(
+    "a an the of in on at to for from by with and or is are was were be been being "
+    "do does did has have had what who whom whose which where when why how that this "
+    "these those it its there their they he she his her him them i me my you your "
+    "now currently current today still ever about into as".split()
+)
+
+#: Words that mean the same thing for retrieval, stemmed once at import. A
+#: question word and a relation word match if their stems are equal or share
+#: one of these concepts.
+_CONCEPT_WORDS: dict[str, str] = {
+    "residence": "live lives living lived home reside resides resident based move moved "
+                 "relocate relocated address hometown stay",
+    "employment": "work works working worked employ employer employed employee job company "
+                  "hire hired firm",
+    "role": "title role position job occupation profession career",
+    "marriage": "married marry spouse husband wife partner wed wedding",
+    "causation": "cause causes caused led lead leads result results why because effect "
+                 "consequence impact",
+    "discovery": "discover discovered found find invent invented create created develop developed",
+}
+
+#: Path cost subtracted, for ranking only, when a path's relations match the
+#: question: 1.0 is a factor of e, enough to lift a superseded (½-weight)
+#: relevant fact above a fully remembered unrelated one.
+RELEVANCE_BONUS = 1.0
+
+_WORD = re.compile(r"[a-z]+")
+
+
+def _stem(word: str) -> str:
+    """Rough suffix-stripping stem: lives/lived/living/live → liv."""
+    # Repeat until stable so discovered → discover → discov and discover → discov agree.
+    for _ in range(3):
+        for suffix in ("ations", "ation", "ingly", "ing", "edly", "ied", "ies", "ed", "es", "er", "s", "e", "y"):
+            if word.endswith(suffix) and len(word) - len(suffix) >= 3:
+                word = word[: -len(suffix)]
+                break
+        else:
+            break
+    return word
+
+
+def _stems(text: str) -> set[str]:
+    return {_stem(w) for w in _WORD.findall(str(text or "").lower()) if w not in _STOPWORDS}
+
+
+_CONCEPTS: dict[str, frozenset[str]] = {
+    name: frozenset(_stem(w) for w in words.split()) for name, words in _CONCEPT_WORDS.items()
+}
+
+
+def _concepts(stems: set[str]) -> set[str]:
+    return {name for name, members in _CONCEPTS.items() if stems & members}
+
+
+def question_profile(question: str, entity_names: list[str] | None = None) -> tuple[set[str], set[str]]:
+    """
+    Stems and concepts of *question*, minus the words of the entity names in
+    it ("Sarah Chen" says who, not what): ``(stems, concepts)``.
+    """
+    stems = _stems(question)
+    for name in entity_names or []:
+        if isinstance(name, dict):  # extraction may return {"name": ..., "type": ...}
+            name = name.get("name", "")
+        stems -= _stems(name)
+    return stems, _concepts(stems)
+
+
+def relation_matches(relationship: str, profile: tuple[set[str], set[str]]) -> bool:
+    """True if *relationship* (snake_case) is what the question profile asks about."""
+    q_stems, q_concepts = profile
+    if not q_stems:
+        return False
+    r_stems = _stems(str(relationship or "").replace("_", " "))
+    return bool(r_stems & q_stems) or bool(_concepts(r_stems) & q_concepts)
+
+
 def build_retrieval_adjacency(nodes: list[dict], edges: list[dict]) -> dict:
     """
     Adjacency list for retrieval, traversable in both directions.
@@ -334,6 +502,10 @@ def _build_path_dict(
             "relationship": edge.get("relationship"),
             "decayed_weight": edge["decayed_weight"],
             "direction": direction,
+            # Dates let /memory/synthesize tell current facts from history.
+            "valid_at": edge.get("valid_at"),
+            "invalid_at": edge.get("invalid_at"),
+            "superseded": edge.get("superseded", False),
         })
 
     return {
@@ -351,17 +523,22 @@ def top_paths(
     k: int = 5,
     source_ids: list[str] | None = None,
     memory_module: object | None = None,
+    question: str = "",
 ) -> list[dict]:
     """
     Orchestration facade: filter → decay → build → Dijkstra → rank.
 
     1. Drop edges invalidated by conflict detection.
-    2. Apply Ebbinghaus decay to the remaining edges.
+    2. Apply Ebbinghaus decay to the remaining edges, then down-weight facts
+       that a later fact of the same single-value kind has replaced
+       (``mark_superseded``: lived_in Boston 2021 vs lives_in Seattle 2024).
     3. Build a bidirectional adjacency with ``-ln(weight)`` costs.
     4. Start from *source_ids*, or from nodes whose name/alias matches
        *query_entities* when no ids are given.
     5. Strengthen the source nodes (recall reinforces memory).
-    6. Return the *k* cheapest multi-hop paths (``score`` = e^-cost, 0–1).
+    6. Return the *k* best multi-hop paths. Paths with a relation that matches
+       *question* (``relation_matches``) are marked ``relevant`` and ranked as if
+       RELEVANCE_BONUS cheaper; ``score`` = e^-cost (0–1) is memory strength only.
 
     Returns ``[]`` when there is no graph, no match, or no multi-hop path.
     """
@@ -382,7 +559,7 @@ def top_paths(
     if not source_ids:
         return []
 
-    decayed = apply_decay(live, nodes)
+    decayed = mark_superseded(apply_decay(live, nodes))
     adjacency = build_retrieval_adjacency(nodes, decayed)
     _persist_source_strengths(source_ids, node_lookup, memory_module)
     result = dijkstra(adjacency, source_ids)
@@ -402,5 +579,10 @@ def top_paths(
         if path_dict is not None:
             paths.append(path_dict)
 
-    paths.sort(key=lambda p: p["total_cost"])
+    # Rank: paths whose relations are what the question asks about come first
+    # (cost - RELEVANCE_BONUS); ``score`` stays the path's memory strength.
+    profile = question_profile(question, query_entities)
+    for p in paths:
+        p["relevant"] = any(relation_matches(e["relationship"], profile) for e in p["edges"])
+    paths.sort(key=lambda p: p["total_cost"] - (RELEVANCE_BONUS if p["relevant"] else 0.0))
     return paths[:k]

@@ -12,6 +12,7 @@ from openai import OpenAI
 from dotenv import load_dotenv
 
 from . import normalize
+from .models import CHAT_EXTRA_BODY, CHAT_MODEL, EMBEDDING_MODEL
 
 # Load .env at module level so NVIDIA_API_KEY is available
 load_dotenv()
@@ -42,10 +43,14 @@ Return JSON only, with no explanation or markdown, in exactly this shape:
 
 Rules:
 - "type" of an entity is one of: person, organization, place, event, concept, technology, product, work, other.
+  Cities, countries, regions and addresses are always "place"; companies and institutions are "organization".
 - Use each entity's full, most specific name, written the same way everywhere it appears.
 - Every "from" and "to" must be the name of an entity in "entities".
 - Relationship "type" is a short snake_case verb phrase in the present tense for facts that are
   true now (lives_in, works_at, causes, invented) and past tense for facts that ended (lived_in, worked_at).
+  A move, new job or other change is true now unless the text says it ended or was replaced:
+  "moved to Seattle in March 2024" is lives_in with valid_at "2024-03", not lived_in.
+  A job title or role is its own relationship: "works as a data engineer" is job_title to "data engineer".
 - "valid_at" is when the relationship became true, as YYYY, YYYY-MM or YYYY-MM-DD, only if the text
   says so; otherwise null. Dates are never entities.
 
@@ -65,10 +70,11 @@ def _call_llm(prompt: str, temperature: float = 0.1, max_tokens: int = 1024) -> 
         The raw text content from the first completion choice.
     """
     response = client.chat.completions.create(
-        model="meta/llama-3.1-70b-instruct",
+        model=CHAT_MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=temperature,
         max_tokens=max_tokens,
+        extra_body=CHAT_EXTRA_BODY,
     )
     return response.choices[0].message.content or ""
 
@@ -211,7 +217,7 @@ def extract_embedding(text: str) -> list[float]:
     """
     response = client.embeddings.create(
         input=[text],
-        model="nvidia/nv-embedqa-e5-v5",
+        model=EMBEDDING_MODEL,
         encoding_format="float",
         extra_body={"input_type": "query"}
     )
@@ -226,6 +232,9 @@ _SYNTHESIS_PROMPT = """\
 You are a knowledge synthesis assistant. Based on the memory paths below, \
 provide a concise insight that connects non-obvious relationships and answers \
 the query. Speak directly and do not repeat the raw path data.
+Each edge's "valid_at" is when that fact became true. An edge with "superseded": true \
+has been replaced by a later fact of the same kind (a newer home or employer): treat it \
+as history, not as the current state.
 
 Query: {query}
 

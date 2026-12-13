@@ -1,7 +1,7 @@
 # Engram Architecture
 
 Engram is an AI-powered memory engine. Plain text is turned into a knowledge
-graph by an LLM (NVIDIA NIM, `meta/llama-3.1-70b-instruct`), stored in Supabase
+graph by an LLM (NVIDIA NIM, `nvidia/nemotron-3.5-lightning-30b-a3b` by default, see `backend/models.py`), stored in Supabase
 (PostgreSQL) with a local SQLite fallback, and retrieved with a pure-Python
 Dijkstra traversal over edges weakened by Ebbinghaus forgetting-curve decay.
 
@@ -51,7 +51,7 @@ backend/main.py ── FastAPI routes, CORS, error mapping
      malformed relationships and self-loops are dropped.
    Returns `{entities: [name], entity_types: {name: type}, relationships: [{from, to, type, valid_at}]}`.
 2. **Entity resolution** (`main._resolve_entity`) — each entity is embedded
-   (`nvidia/nv-embedqa-e5-v5`) and `memory.get_similar_candidates` returns nodes
+   (`nvidia/nemotron-3.5-embed-1b` by default) and `memory.get_similar_candidates` returns nodes
    above cosine similarity 0.60.
    - If a candidate already has this exact name, canonical name or alias, it is
      reused with no LLM call.
@@ -82,15 +82,29 @@ backend/main.py ── FastAPI routes, CORS, error mapping
 3. **Decay.** `decayed_weight = weight · exp(-days_elapsed / S)`, `S` = the source
    node's strength (≥ 0.001). Decay is recomputed from `weight` and `created_at`
    every time and never written back, so it cannot compound.
+   **Superseded facts** are then halved: for relations that hold one value at a
+   time (home, employer, job title, spouse; `graph.SINGLE_VALUE_FAMILIES`), an edge
+   is superseded when another edge from the same node in the same family has a
+   later `valid_at` (or, without two dates, is present tense where this one is past
+   tense). So `lived_in Boston (2021)` ranks below `lives_in Seattle (2024)` even if
+   it was stored later. Cumulative facts (`discovered`, `led_to`) are never affected.
 4. **Rank.** Each hop costs `-ln(decayed_weight) + 0.05`, so a path's cost is
    `-ln(product of its weights)` plus a small per-hop penalty: the best path is the
    one whose links are all strongly remembered, and shorter wins ties. Edges can be
    walked backwards (+0.25) so "what caused X?" works from X. `score = e^-cost` (0–1).
 5. **Reinforce.** Source nodes get `strength += 0.1` and `access_count += 1`.
+6. **Match the question.** The question's words (minus the entity names in it) are
+   stemmed and grouped into concepts (`graph._CONCEPT_WORDS`: residence, employment,
+   role, marriage, causation, discovery). A path with a relation that matches, e.g.
+   "Where does Sarah Chen live?" → `lives_in` / `lived_in`, is marked `relevant` and
+   ranked as if its cost were 1.0 lower. `score` stays pure memory strength. No model
+   call; a question with no relational words keeps the plain cost order.
 
 Each path is `{path: [nodes], edges: [{id, from_id, to_id, relationship,
-decayed_weight, direction}], total_cost, score}`; `direction` is `forward` or
-`backward`.
+decayed_weight, direction, valid_at, invalid_at, superseded}], total_cost, score,
+relevant}`;
+`direction` is `forward` or `backward`. `/memory/synthesize` sees the dates and the
+`superseded` flag, so it answers "now" questions from current facts.
 
 ### Uploads
 `/memory/upload` extracts text with `upload.py` (PyMuPDF for PDF, python-docx for Word),
