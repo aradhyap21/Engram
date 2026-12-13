@@ -16,6 +16,7 @@ create table public.nodes (
     source_mention text,
     model_used text,
     decided_at timestamp with time zone,
+    reasoning text,
     strength float default 1.0,
     access_count int default 0,
     created_at timestamp with time zone default timezone('utc'::text, now())
