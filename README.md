@@ -55,8 +55,7 @@ Engram/
 │   └── integration/             # Manual end-to-end scripts (need NVIDIA_API_KEY)
 ├── docs/
 │   ├── architecture.md          # Design & module reference
-│   ├── rlm/                     # RLM query format & security notes
-│   └── reports/                 # Code-quality metrics report
+│   └── rlm/                     # RLM query format & security notes
 ├── .env.example                 # Environment variable template
 ├── pyproject.toml               # Package metadata & tool config
 ├── LICENSE
