@@ -1,7 +1,11 @@
 import os
 from dotenv import load_dotenv
 
-# load env manually
+# Point Supabase at an address that cannot resolve *before* importing the
+# backend, so every call falls back to the local SQLite file. load_dotenv does
+# not override variables that are already set, so .env cannot undo this.
+os.environ["SUPABASE_URL"] = "https://local-only.invalid"
+os.environ["SUPABASE_KEY"] = "local-only"
 load_dotenv()
 
 from backend.main import store_memory, MemoryRequest
@@ -87,9 +91,4 @@ def main():
         print("\nSOME TESTS FAILED.")
 
 if __name__ == "__main__":
-    # temporarily clear SUPABASE vars to force local fallback
-    if "SUPABASE_URL" in os.environ:
-        del os.environ["SUPABASE_URL"]
-    if "SUPABASE_KEY" in os.environ:
-        del os.environ["SUPABASE_KEY"]
     main()

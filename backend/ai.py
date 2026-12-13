@@ -12,6 +12,7 @@ from openai import OpenAI
 from dotenv import load_dotenv
 
 from . import normalize
+from .models import CHAT_EXTRA_BODY, CHAT_MODEL, EMBEDDING_MODEL
 
 # Load .env at module level so NVIDIA_API_KEY is available
 load_dotenv()
@@ -65,10 +66,11 @@ def _call_llm(prompt: str, temperature: float = 0.1, max_tokens: int = 1024) -> 
         The raw text content from the first completion choice.
     """
     response = client.chat.completions.create(
-        model="meta/llama-3.1-70b-instruct",
+        model=CHAT_MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=temperature,
         max_tokens=max_tokens,
+        extra_body=CHAT_EXTRA_BODY,
     )
     return response.choices[0].message.content or ""
 
@@ -211,7 +213,7 @@ def extract_embedding(text: str) -> list[float]:
     """
     response = client.embeddings.create(
         input=[text],
-        model="nvidia/nv-embedqa-e5-v5",
+        model=EMBEDDING_MODEL,
         encoding_format="float",
         extra_body={"input_type": "query"}
     )

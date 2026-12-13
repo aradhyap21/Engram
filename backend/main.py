@@ -36,6 +36,7 @@ from .rlm.routes import router as rlm_router
 from .entity_resolution_v2 import resolve_entity, EntityCandidate
 from .conflict_detection import detect_conflicts
 from . import normalize
+from .models import CHAT_MODEL
 import logging
 import json
 from datetime import datetime, timezone
@@ -235,7 +236,7 @@ def _resolve_entity(name: str, entity_type: str, context: str) -> dict:
             mention_type=entity_type,
             context=context,
             candidates=[_to_candidate(c) for c in similar],
-            model="meta/llama-3.1-70b-instruct",
+            model=CHAT_MODEL,
         )
     except Exception as exc:
         logger.warning("Entity resolution failed for %r (%s); flagged for review", name, exc)

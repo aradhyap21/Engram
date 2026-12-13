@@ -1,7 +1,7 @@
 # Engram Architecture
 
 Engram is an AI-powered memory engine. Plain text is turned into a knowledge
-graph by an LLM (NVIDIA NIM, `meta/llama-3.1-70b-instruct`), stored in Supabase
+graph by an LLM (NVIDIA NIM, `nvidia/nemotron-3.5-lightning-30b-a3b` by default, see `backend/models.py`), stored in Supabase
 (PostgreSQL) with a local SQLite fallback, and retrieved with a pure-Python
 Dijkstra traversal over edges weakened by Ebbinghaus forgetting-curve decay.
 
@@ -51,7 +51,7 @@ backend/main.py ── FastAPI routes, CORS, error mapping
      malformed relationships and self-loops are dropped.
    Returns `{entities: [name], entity_types: {name: type}, relationships: [{from, to, type, valid_at}]}`.
 2. **Entity resolution** (`main._resolve_entity`) — each entity is embedded
-   (`nvidia/nv-embedqa-e5-v5`) and `memory.get_similar_candidates` returns nodes
+   (`nvidia/nemotron-3.5-embed-1b` by default) and `memory.get_similar_candidates` returns nodes
    above cosine similarity 0.60.
    - If a candidate already has this exact name, canonical name or alias, it is
      reused with no LLM call.

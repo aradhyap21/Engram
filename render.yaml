@@ -1,0 +1,32 @@
+# Render blueprint: https://render.com/docs/blueprint-spec
+# Dashboard -> New -> Blueprint -> pick this repository. Render asks for the
+# values marked `sync: false`; ENGRAM_API_KEY is generated for you (copy it
+# from the service's Environment tab and paste it into the UI's Settings).
+services:
+  - type: web
+    name: engram
+    runtime: python
+    plan: free
+    # Editable install: backend/main.py serves ../frontend relative to itself.
+    buildCommand: pip install -e .
+    # Render terminates HTTPS at its proxy; trusting X-Forwarded-* lets the
+    # same-origin check see https://<host>, so the UI isn't refused with 403.
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips="*"
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY # service_role key: keep it only here and in your local .env
+        sync: false
+      - key: NVIDIA_API_KEY
+        sync: false
+      # Required on a public server: the backend holds the service_role key,
+      # so without this anyone with the URL could read and change your data.
+      - key: ENGRAM_API_KEY
+        generateValue: true
+      # The RLM sandbox runs model-written code; docs/rlm/security.md says to
+      # keep it off on any server other people can reach.
+      - key: ENGRAM_RLM_ENABLED
+        value: "0"

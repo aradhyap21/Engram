@@ -15,10 +15,12 @@ from openai import OpenAI
 from pydantic import BaseModel, Field, model_validator
 from dotenv import load_dotenv
 
+from .models import CHAT_EXTRA_BODY, CHAT_MODEL
+
 load_dotenv()
 
 NVIDIA_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
-DEFAULT_MODEL = "meta/llama-3.1-70b-instruct"
+DEFAULT_MODEL = CHAT_MODEL
 
 CONFLICT_DETECTION_SYSTEM = """\
 You are a contradiction-detection engine for a temporal knowledge graph. You
@@ -161,6 +163,7 @@ def detect_conflicts(
             model=model,
             messages=messages,
             tools=[tool],
+            extra_body=CHAT_EXTRA_BODY,
             tool_choice={"type": "function", "function": {"name": "record_conflicts"}},
         )
         message = response.choices[0].message
