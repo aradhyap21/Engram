@@ -44,6 +44,7 @@ code { font-size: .9em; background: var(--field); padding: .1em .35em; border-ra
 .row { display: flex; gap: 8px; }
 .row > .btn { flex: 1; }
 .row.between { justify-content: space-between; align-items: center; }
+.row.between > .btn { flex: none; } /* a label-and-action row: keep the button its own size */
 .row.end { justify-content: flex-end; }
 .row.end > .btn { flex: none; }
 .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); margin-top: 8px; }
@@ -110,14 +111,50 @@ button:focus-visible, a:focus-visible, .dropzone:focus-within, summary:focus-vis
 .tools { width: 340px; flex: none; border-right: 1px solid var(--line); }
 .detail { width: 320px; flex: none; border-left: 1px solid var(--line); overflow: auto; }
 
-.tool-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 12px; border-bottom: 1px solid var(--line); }
+.tool-tabs {
+  --tab-accent: var(--cyan);
+  position: relative; isolation: isolate;
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 12px; border-bottom: 1px solid var(--line);
+}
+/* Each tool's indicator takes the colour of that tool's main action. */
+.tool-tabs[data-active="deep"] { --tab-accent: var(--violet); }
+.tool-tabs[data-active="review"] { --tab-accent: var(--amber); }
 .tool-tab {
+  position: relative; z-index: 1;
   font: 600 13px var(--sans); color: var(--muted); background: transparent; cursor: pointer;
   border: 1px solid transparent; border-radius: 7px; padding: 8px 4px;
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  transition: color .2s ease, background-color .2s ease;
 }
 .tool-tab:hover { background: #131c2e; color: var(--text); }
 .tool-tab[aria-selected="true"] { background: #131c2e; color: var(--cyan); border-color: #24344f; }
+
+/* Morphing indicator (added by app.js). It replaces the per-tab highlight:
+   on a switch it stretches across both tabs, then settles on the new one. */
+.tool-tabs.morph .tool-tab[aria-selected="true"] {
+  background: transparent; border-color: transparent; color: var(--tab-accent);
+  transition-delay: .16s; /* the label lights up as the indicator lands */
+}
+.tool-tabs.morph .tool-tab[aria-selected="true"]:hover { background: transparent; }
+.tab-blob {
+  position: absolute; top: 0; left: 0; z-index: 0; pointer-events: none;
+  border-radius: 7px; background: #131c2e;
+  border: 1px solid color-mix(in srgb, var(--tab-accent) 32%, var(--line-2));
+  box-shadow: 0 8px 20px -14px var(--tab-accent);
+  /* Fast colour change: the indicator takes the new tool's colour early in its
+     travel instead of passing through a muddy mix of the two. */
+  transition: border-color .12s ease, box-shadow .12s ease;
+}
+.tab-blob::after { /* accent glint along the bottom edge */
+  content: ""; position: absolute; left: 22%; right: 22%; bottom: -1px; height: 2px;
+  border-radius: 2px; background: var(--tab-accent); opacity: .85;
+  transition: background-color .12s ease;
+}
+.panel.panel-enter { animation: panel-in .18s cubic-bezier(.2, .7, .3, 1) both; }
+@keyframes panel-in {
+  from { opacity: 0; transform: translateX(calc(var(--enter-dir, 1) * 10px)); }
+  to { opacity: 1; transform: none; }
+}
 .count { font: 500 10px var(--mono); background: var(--amber); color: #1a1204; border-radius: 999px; padding: 0 5px; }
 .panel { padding: 18px; display: flex; flex-direction: column; gap: 14px; overflow: auto; flex: 1; }
 

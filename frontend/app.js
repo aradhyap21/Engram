@@ -128,26 +128,102 @@ function initSettings() {
 /* ───────────────────────── Tool tabs ───────────────────────── */
 
 const TOOLS = ['store', 'ask', 'deep', 'review'];
+let activeTool = 'store';
 
 function showTool(name) {
+  const prev = activeTool;
+  activeTool = name;
   for (const t of TOOLS) {
     const on = t === name;
     $(`#tab-${t}`).setAttribute('aria-selected', String(on));
     $(`#tab-${t}`).tabIndex = on ? 0 : -1;
     $(`#panel-${t}`).hidden = !on;
   }
+  if (prev !== name) {
+    moveTabBlob(name, true);
+    // The new panel slides in from the side the indicator travelled towards.
+    const panel = $(`#panel-${name}`);
+    panel.style.setProperty('--enter-dir', TOOLS.indexOf(name) > TOOLS.indexOf(prev) ? '1' : '-1');
+    panel.classList.remove('panel-enter');
+    void panel.offsetWidth; // restart the animation on quick repeat switches
+    panel.classList.add('panel-enter');
+  }
   if (name === 'review') loadReview();
   if (name !== 'ask') clearHighlight();
 }
 
+/* Morphing tab indicator: one shape behind the tabs that, on a switch,
+   stretches to span the old and the new tab (with a slight squash), then
+   contracts onto the new one. Longer jumps take a little longer. */
+
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+let tabBlobAnim = null;
+
+function tabBox(name) {
+  const bar = $('.tool-tabs');
+  const b = bar.getBoundingClientRect();
+  const r = $(`#tab-${name}`).getBoundingClientRect();
+  // Offsets are relative to the bar's padding box (the blob's containing block).
+  return { x: r.left - b.left - bar.clientLeft, y: r.top - b.top - bar.clientTop, w: r.width, h: r.height };
+}
+
+function blobFrame({ x, y, w, h }) {
+  return { transform: `translate(${x}px, ${y}px)`, width: `${w}px`, height: `${h}px` };
+}
+
+function moveTabBlob(name, animate) {
+  const bar = $('.tool-tabs');
+  const blob = $('#tab-blob');
+  if (!blob) return;
+  bar.dataset.active = name;
+  const to = tabBox(name);
+  if (!to.w) return; // not laid out yet (e.g. behind the loader); the ResizeObserver retries
+
+  // Start from wherever the blob is right now, even mid-morph.
+  const cs = getComputedStyle(blob);
+  const m = new DOMMatrixReadOnly(cs.transform === 'none' ? undefined : cs.transform);
+  const from = { x: m.m41, y: m.m42, w: parseFloat(cs.width) || 0, h: parseFloat(cs.height) || 0 };
+
+  if (tabBlobAnim) { tabBlobAnim.cancel(); tabBlobAnim = null; }
+  Object.assign(blob.style, blobFrame(to));
+  if (!animate || reducedMotion.matches || !from.w || !blob.animate) return;
+
+  const left = Math.min(from.x, to.x);
+  const right = Math.max(from.x + from.w, to.x + to.w);
+  const squash = 3;
+  const span = { x: left, y: to.y + squash / 2, w: right - left, h: to.h - squash };
+  const hops = Math.max(1, Math.round(Math.abs(to.x - from.x) / Math.max(to.w, 1)));
+  tabBlobAnim = blob.animate([
+    { ...blobFrame(from), offset: 0, easing: 'cubic-bezier(.45, 0, .2, 1)' },
+    { ...blobFrame(span), offset: 0.45, easing: 'cubic-bezier(.2, .9, .25, 1.12)' },
+    { ...blobFrame(to), offset: 1 },
+  ], { duration: Math.min(260 + hops * 70, 470) });
+  tabBlobAnim.onfinish = () => { tabBlobAnim = null; };
+}
+
 function initTabs() {
+  const bar = $('.tool-tabs');
+  const blob = document.createElement('span');
+  blob.className = 'tab-blob';
+  blob.id = 'tab-blob';
+  blob.setAttribute('aria-hidden', 'true');
+  bar.prepend(blob);
+  bar.classList.add('morph');
+  moveTabBlob(activeTool, false);
+  // Re-seat the indicator whenever the bar's size changes (resize, layout switch, fonts).
+  new ResizeObserver(() => moveTabBlob(activeTool, false)).observe(bar);
+
   document.querySelectorAll('.tool-tab').forEach((tab) => {
     tab.addEventListener('click', () => showTool(tab.dataset.tool));
     tab.addEventListener('keydown', (e) => {
       const i = TOOLS.indexOf(tab.dataset.tool);
-      const next = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
-      if (next) {
-        const t = TOOLS[(i + next + TOOLS.length) % TOOLS.length];
+      let t = null;
+      if (e.key === 'ArrowRight') t = TOOLS[(i + 1) % TOOLS.length];
+      else if (e.key === 'ArrowLeft') t = TOOLS[(i - 1 + TOOLS.length) % TOOLS.length];
+      else if (e.key === 'Home') t = TOOLS[0];
+      else if (e.key === 'End') t = TOOLS[TOOLS.length - 1];
+      if (t) {
+        e.preventDefault();
         showTool(t);
         $(`#tab-${t}`).focus();
       }
