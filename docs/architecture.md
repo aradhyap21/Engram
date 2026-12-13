@@ -1,0 +1,86 @@
+# Engram Architecture
+
+Engram is an AI-powered memory engine. Plain text is turned into a knowledge
+graph by an LLM (NVIDIA NIM, `meta/llama-3.1-70b-instruct`), stored in Supabase
+(PostgreSQL) with a local SQLite fallback, and retrieved with a pure-Python
+Dijkstra traversal over edges weakened by Ebbinghaus forgetting-curve decay.
+
+```
+frontend/ (static HTML + vanilla JS)
+   │  HTTP (http://localhost:8000)
+   ▼
+backend/main.py ── FastAPI routes, CORS, error mapping
+   ├── ai.py                    NVIDIA NIM: entity extraction, embeddings, synthesis
+   ├── entity_resolution_v2.py  multi-candidate entity resolution
+   ├── conflict_detection.py    temporal conflict detection for exclusive relations
+   ├── graph.py                 Ebbinghaus decay + multi-source Dijkstra
+   ├── memory.py                Supabase CRUD with SQLite fallback
+   ├── upload.py                PDF / Word text extraction (not yet routed)
+   └── rlm/                     Recursive Language Model engine (/rlm/query)
+```
+
+## Modules
+
+### `main.py` — FastAPI application
+- Loads `.env` and requires `SUPABASE_URL`, `SUPABASE_KEY`, `NVIDIA_API_KEY`.
+- Mounts CORS (all origins) and the RLM router at `/rlm`.
+- Routes:
+  - `GET /health` → `{"status": "ok"}`
+  - `POST /memory` `{text}` → `{nodes_stored, edges_stored, node_ids}`
+  - `GET /memory/retrieve?query=` → `{query, paths}`
+  - `GET /memory/synthesize?query=` → `{query, insight, paths_used}`
+  - `POST /rlm/query` → see [rlm/query-structure.md](rlm/query-structure.md)
+- Error mapping: `ValueError` → 422, `RuntimeError` → 503, anything else → 500.
+
+### Ingestion pipeline (`POST /memory`)
+1. **Extraction** — `ai.extract_entities` returns `{entities, relationships}`.
+2. **Entity resolution** — each entity is embedded (`nvidia/nv-embedqa-e5-v5`);
+   `memory.get_similar_candidates` returns nodes above cosine similarity 0.60;
+   `entity_resolution_v2.resolve_entity` scores them with the LLM and decides:
+   - `MERGE` — add aliases to the existing node
+   - `CREATE_NEW` — insert a new node
+   - `RELATED_SUBENTITY` — insert a new node plus a `subentity_of` edge
+   - `NEEDS_REVIEW` — insert a new node flagged `pending_review`
+3. **Conflict detection** — relations classified as *exclusive* in
+   `RELATION_CLASSIFICATION` (`lives_in`, `current_employer`, `marital_status`,
+   `job_title`) are checked against active edges. The LLM chooses
+   `INVALIDATE_EXISTING`, `INVALIDATE_NEW`, `KEEP_BOTH` or `MERGE_FACTS`.
+   Edges carry `valid_at` / `invalid_at` / `fact_text`, so history is preserved.
+
+### Retrieval (`graph.py`)
+- `apply_decay(edges, nodes)` — `decayed_weight = weight · exp(-days_elapsed / S)`,
+  where `S` is the source node's strength (clamped to ≥ 0.001). Inputs are not mutated.
+- `build_adjacency(nodes, edges)` — `{node_id: [(neighbour_id, decayed_weight, edge_id), ...]}`.
+- `dijkstra(adjacency, source_ids)` — multi-source, `heapq`-based; unreachable nodes omitted.
+- `top_paths(nodes, edges, query_entities, k=5)` — matches query entities to nodes
+  (case-insensitive), runs Dijkstra and returns the `k` cheapest multi-hop paths.
+  Side effects: source nodes get `strength += 0.1` and `access_count += 1`;
+  decayed edge weights are persisted.
+
+### `memory.py` — data layer
+- supabase-py client for all reads and writes.
+- On network errors it falls back to a local SQLite file (`backend/memorymesh.db`, gitignored).
+- Embeddings are stored as JSON; similarity search runs in Python.
+
+### `rlm/` — Recursive Language Model engine
+- Based on *Recursive Language Models* (Zhang, Kraska, Khattab).
+- The orchestrating LLM writes Python that runs in a subprocess with the input
+  bound to `CONTEXT_DATA`, and may call `llm_ask(data, question)` on slices.
+- Bounded by recursion depth, sub-call count, wall-clock time and token caps.
+- The sandbox is defense-in-depth, not a hardened boundary — read
+  [rlm/security.md](rlm/security.md) before exposing it.
+
+## Data model
+
+See [`backend/schema.sql`](../backend/schema.sql).
+
+| Table | Key columns |
+|-------|-------------|
+| `nodes` | `id`, `content`, `entity_type`, `canonical_name`, `aliases`, `embedding`, `pending_review`, `strength`, `access_count`, `created_at` |
+| `edges` | `id`, `from_id`, `to_id`, `relationship`, `fact_text`, `valid_at`, `invalid_at`, `weight`, `created_at` |
+
+## Testing
+
+- `tests/` — unit tests with mocked Supabase and OpenAI clients (pytest + hypothesis).
+- `tests/integration/` — manual end-to-end scripts that call the real NVIDIA API
+  and use the SQLite fallback. They are not collected by pytest.
