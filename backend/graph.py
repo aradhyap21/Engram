@@ -6,7 +6,9 @@ from the standard library. No third-party graph libraries used.
 """
 
 import heapq
+import json
 import math
+import re
 from datetime import datetime, timezone
 
 
@@ -165,33 +167,116 @@ def dijkstra(adjacency: dict, source_ids: list[str]) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# top_paths helpers — extracted to keep each function at a single concern
+# Retrieval: costs, matching and top_paths
 # ---------------------------------------------------------------------------
 
+#: Added to every hop so that, between equally strong chains, shorter wins.
+HOP_PENALTY = 0.05
+#: Extra cost for walking an edge against its direction ("what caused X?").
+BACKWARD_PENALTY = 0.25
+#: Floor for weights before taking the log, so fully-faded edges stay finite.
+MIN_WEIGHT = 1e-6
 
-def _match_source_nodes(nodes: list[dict], query_entities: list[str]) -> list[str]:
+
+def edge_cost(decayed_weight: float) -> float:
     """
-    Return a list of node UUIDs whose ``content`` matches any query entity.
+    Dijkstra cost of traversing an edge with *decayed_weight*.
 
-    Matching is case-insensitive and bidirectional (query substring of content
-    OR content substring of query).
-
-    Args:
-        nodes:           Full node list from the graph.
-        query_entities:  Entity strings from the user's query.
-
-    Returns:
-        List of matching node UUIDs (may be empty).
+    ``-ln(w)`` makes a path's total cost ``-ln(product of its weights)``, so
+    the cheapest path is the one whose links are most strongly remembered:
+    a fresh edge (w = 1) costs only the hop penalty, a faded one costs more.
+    Weights above 1 are treated as 1.
     """
-    query_lower = {q.lower() for q in query_entities}
+    w = min(max(float(decayed_weight), MIN_WEIGHT), 1.0)
+    return -math.log(w) + HOP_PENALTY
+
+
+def _is_active(edge: dict, now: datetime) -> bool:
+    """True unless the edge has an ``invalid_at`` at or before *now*."""
+    raw = edge.get("invalid_at")
+    if not raw:
+        return True
+    try:
+        invalid_at = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return False  # unparseable invalidation: treat as invalid, never as live
+    if invalid_at.tzinfo is None:
+        invalid_at = invalid_at.replace(tzinfo=timezone.utc)
+    return invalid_at > now
+
+
+def active_edges(edges: list[dict]) -> list[dict]:
+    """Edges that have not been invalidated by conflict detection."""
+    now = datetime.now(timezone.utc)
+    return [e for e in edges if _is_active(e, now)]
+
+
+def build_retrieval_adjacency(nodes: list[dict], edges: list[dict]) -> dict:
+    """
+    Adjacency list for retrieval, traversable in both directions.
+
+    Expects decayed edges (from ``apply_decay``). Each entry is
+    ``(neighbour_id, cost, (edge_id, direction))`` where direction is
+    ``"forward"`` or ``"backward"``; backward hops carry BACKWARD_PENALTY.
+    """
+    adjacency: dict = {node["id"]: [] for node in nodes}
+    for edge in edges:
+        a, b = edge["from_id"], edge["to_id"]
+        cost = edge_cost(edge["decayed_weight"])
+        adjacency.setdefault(a, []).append((b, cost, (edge["id"], "forward")))
+        adjacency.setdefault(b, []).append((a, cost + BACKWARD_PENALTY, (edge["id"], "backward")))
+    return adjacency
+
+
+_NON_WORD = re.compile(r"[^\w\s]")
+
+
+def _normalise(text: str) -> str:
+    return " ".join(_NON_WORD.sub(" ", str(text).lower()).split())
+
+
+def _names(node: dict) -> list[str]:
+    """A node's name plus its aliases (stored as a list or a JSON string)."""
+    aliases = node.get("aliases") or []
+    if isinstance(aliases, str):
+        try:
+            aliases = json.loads(aliases)
+        except json.JSONDecodeError:
+            aliases = []
+    return [node.get("content") or "", *[a for a in aliases if isinstance(a, str)]]
+
+
+def _names_match(query: str, name: str) -> bool:
+    """
+    Exact match, or whole-word containment either way when the shorter
+    side has at least 3 characters ("watt" matches "James Watt";
+    "ai" does not match "Britain").
+    """
+    if not query or not name:
+        return False
+    if query == name:
+        return True
+    short, long_ = sorted((query, name), key=len)
+    return len(short) >= 3 and re.search(rf"\b{re.escape(short)}\b", long_) is not None
+
+
+def match_source_nodes(nodes: list[dict], query_entities: list[str]) -> list[str]:
+    """
+    Return the ids of nodes whose name or any alias matches a query entity
+    (case- and punctuation-insensitive, on whole words).
+    """
+    queries = [q for q in (_normalise(e) for e in query_entities) if q]
+    if not queries:
+        return []
     return [
         n["id"]
         for n in nodes
-        if any(
-            q in n["content"].lower() or n["content"].lower() in q
-            for q in query_lower
-        )
+        if any(_names_match(q, _normalise(name)) for name in _names(n) for q in queries)
     ]
+
+
+# Backwards-compatible name used by older callers.
+_match_source_nodes = match_source_nodes
 
 
 def _persist_source_strengths(
@@ -200,26 +285,18 @@ def _persist_source_strengths(
     memory_module: object,
 ) -> None:
     """
-    Increment strength and access_count for every Dijkstra source node.
-
-    Failures are swallowed so that retrieval always returns results even when
-    the persistence layer is temporarily unavailable.
-
-    Args:
-        source_ids:    UUIDs of the nodes used as Dijkstra sources.
-        node_lookup:   Mapping from node UUID → node dict.
-        memory_module: The ``memory`` module (passed in to avoid circular import).
+    Recall strengthens memory: add 0.1 to strength and 1 to access_count for
+    every source node. Failures are swallowed so retrieval still returns.
     """
     for node_id in source_ids:
         node = node_lookup.get(node_id)
         if node is None:
             continue
-        new_strength = node["strength"] + 0.1
-        new_access_count = node["access_count"] + 1
         try:
-            memory_module.update_node_strength(node_id, new_strength, new_access_count)
+            memory_module.update_node_strength(
+                node_id, node.get("strength", 1.0) + 0.1, node.get("access_count", 0) + 1
+            )
         except Exception:
-            # Non-fatal: retrieval still returns results
             pass
 
 
@@ -228,45 +305,43 @@ def _build_path_dict(
     total_cost: float,
     node_lookup: dict[str, dict],
     edge_lookup: dict[tuple, dict],
-    memory_module: object,
 ) -> dict | None:
     """
-    Construct a single path dict and persist decayed edge weights.
-
-    Returns ``None`` if any node or edge in the path cannot be resolved,
-    so the caller can safely skip incomplete paths.
-
-    Args:
-        path_list:     Ordered list of node UUIDs from source to destination.
-        total_cost:    Dijkstra total cost for this path.
-        node_lookup:   UUID → node dict mapping.
-        edge_lookup:   (from_id, to_id) → decayed edge dict mapping.
-        memory_module: The ``memory`` module for persisting decayed weights.
-
-    Returns:
-        A path dict with keys ``path``, ``edges``, ``total_cost``, or ``None``.
+    Turn a Dijkstra node path into the API's path dict, or ``None`` if a node
+    or edge cannot be resolved. For each hop the forward edge is preferred;
+    otherwise the reverse edge is used and marked ``"direction": "backward"``.
+    Decayed weights are NOT written back: decay is always computed from the
+    stored weight and ``created_at``, so it never compounds.
     """
     path_nodes: list[dict] = []
     for nid in path_list:
         n = node_lookup.get(nid)
         if n is None:
             return None
-        path_nodes.append({"id": n["id"], "content": n["content"], "entity_type": n["entity_type"]})
+        path_nodes.append({"id": n["id"], "content": n["content"], "entity_type": n.get("entity_type")})
 
     path_edges: list[dict] = []
-    for i in range(len(path_list) - 1):
-        from_id = path_list[i]
-        to_id = path_list[i + 1]
-        edge = edge_lookup.get((from_id, to_id))
+    for a, b in zip(path_list, path_list[1:]):
+        edge, direction = edge_lookup.get((a, b)), "forward"
+        if edge is None:
+            edge, direction = edge_lookup.get((b, a)), "backward"
         if edge is None:
             return None
-        path_edges.append({"relationship": edge["relationship"], "decayed_weight": edge["decayed_weight"]})
-        try:
-            memory_module.update_edge_weight(edge["id"], edge["decayed_weight"])
-        except Exception:
-            pass
+        path_edges.append({
+            "id": edge["id"],
+            "from_id": edge["from_id"],
+            "to_id": edge["to_id"],
+            "relationship": edge.get("relationship"),
+            "decayed_weight": edge["decayed_weight"],
+            "direction": direction,
+        })
 
-    return {"path": path_nodes, "edges": path_edges, "total_cost": total_cost}
+    return {
+        "path": path_nodes,
+        "edges": path_edges,
+        "total_cost": total_cost,
+        "score": math.exp(-total_cost),
+    }
 
 
 def top_paths(
@@ -274,59 +349,58 @@ def top_paths(
     edges: list[dict],
     query_entities: list[str],
     k: int = 5,
+    source_ids: list[str] | None = None,
+    memory_module: object | None = None,
 ) -> list[dict]:
     """
-    Orchestration facade: decay → build → Dijkstra → rank → return top-k paths.
+    Orchestration facade: filter → decay → build → Dijkstra → rank.
 
-    Steps:
-        1. Apply Ebbinghaus decay to every edge.
-        2. Build adjacency list.
-        3. Match query_entities (strings) to node UUIDs via case-insensitive
-           comparison against each node's ``content`` field.
-        4. Run multi-source Dijkstra from the matched source node IDs.
-        5. Persist side-effects via helper functions.
-        6. Return the top-k path dicts sorted ascending by ``total_cost``.
+    1. Drop edges invalidated by conflict detection.
+    2. Apply Ebbinghaus decay to the remaining edges.
+    3. Build a bidirectional adjacency with ``-ln(weight)`` costs.
+    4. Start from *source_ids*, or from nodes whose name/alias matches
+       *query_entities* when no ids are given.
+    5. Strengthen the source nodes (recall reinforces memory).
+    6. Return the *k* cheapest multi-hop paths (``score`` = e^-cost, 0–1).
 
-    Args:
-        nodes:           List of node dicts from Supabase.
-        edges:           List of edge dicts from Supabase.
-        query_entities:  List of entity name strings from the user's query.
-        k:               Maximum number of paths to return (default 5).
-
-    Returns:
-        A list of at most *k* path dicts sorted ascending by ``total_cost``.
-        Returns ``[]`` when nodes/edges are empty, no entities match, or
-        Dijkstra finds no multi-hop paths.
-
-    Satisfies Requirements: 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 4.1–4.5
+    Returns ``[]`` when there is no graph, no match, or no multi-hop path.
     """
-    # Import memory here to avoid any potential circular-import issues.
-    from . import memory  # noqa: PLC0415
+    if memory_module is None:
+        from . import memory as memory_module  # noqa: PLC0415  (avoid import cycle)
 
     if not nodes or not edges:
         return []
 
-    decayed_edges = apply_decay(edges, nodes)
-    adjacency = build_adjacency(nodes, decayed_edges)
+    live = active_edges(edges)
+    if not live:
+        return []
 
-    source_ids = _match_source_nodes(nodes, query_entities)
+    if source_ids is None:
+        source_ids = match_source_nodes(nodes, query_entities)
+    node_lookup: dict[str, dict] = {n["id"]: n for n in nodes}
+    source_ids = [sid for sid in dict.fromkeys(source_ids) if sid in node_lookup]
     if not source_ids:
         return []
 
-    node_lookup: dict[str, dict] = {n["id"]: n for n in nodes}
-    _persist_source_strengths(source_ids, node_lookup, memory)
+    decayed = apply_decay(live, nodes)
+    adjacency = build_retrieval_adjacency(nodes, decayed)
+    _persist_source_strengths(source_ids, node_lookup, memory_module)
+    result = dijkstra(adjacency, source_ids)
 
-    dijkstra_result = dijkstra(adjacency, source_ids)
+    # Keep the strongest edge per ordered pair when there are parallel edges.
+    edge_lookup: dict[tuple, dict] = {}
+    for e in decayed:
+        key = (e["from_id"], e["to_id"])
+        if key not in edge_lookup or e["decayed_weight"] > edge_lookup[key]["decayed_weight"]:
+            edge_lookup[key] = e
 
-    edge_lookup: dict[tuple, dict] = {(e["from_id"], e["to_id"]): e for e in decayed_edges}
-
-    path_dicts: list[dict] = []
-    for node_id, (total_cost, path_list) in dijkstra_result.items():
+    paths: list[dict] = []
+    for total_cost, path_list in result.values():
         if len(path_list) <= 1:
             continue
-        path_dict = _build_path_dict(path_list, total_cost, node_lookup, edge_lookup, memory)
+        path_dict = _build_path_dict(path_list, total_cost, node_lookup, edge_lookup)
         if path_dict is not None:
-            path_dicts.append(path_dict)
+            paths.append(path_dict)
 
-    path_dicts.sort(key=lambda p: p["total_cost"])
-    return path_dicts[:k]
+    paths.sort(key=lambda p: p["total_cost"])
+    return paths[:k]

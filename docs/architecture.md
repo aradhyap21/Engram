@@ -51,15 +51,24 @@ backend/main.py ── FastAPI routes, CORS, error mapping
    `INVALIDATE_EXISTING`, `INVALIDATE_NEW`, `KEEP_BOTH` or `MERGE_FACTS`.
    Edges carry `valid_at` / `invalid_at` / `fact_text`, so history is preserved.
 
-### Retrieval (`graph.py`)
-- `apply_decay(edges, nodes)` — `decayed_weight = weight · exp(-days_elapsed / S)`,
-  where `S` is the source node's strength (clamped to ≥ 0.001). Inputs are not mutated.
-- `build_adjacency(nodes, edges)` — `{node_id: [(neighbour_id, decayed_weight, edge_id), ...]}`.
-- `dijkstra(adjacency, source_ids)` — multi-source, `heapq`-based; unreachable nodes omitted.
-- `top_paths(nodes, edges, query_entities, k=5)` — matches query entities to nodes
-  (case-insensitive), runs Dijkstra and returns the `k` cheapest multi-hop paths.
-  Side effects: source nodes get `strength += 0.1` and `access_count += 1`;
-  decayed edge weights are persisted.
+### Retrieval (`graph.py`, `main._find_paths`)
+1. **Find where to start.** The query's entities are matched against node names
+   and aliases (case- and punctuation-insensitive, whole words: "watt" matches
+   "James Watt", "ai" does not match "Britain"). If nothing matches, the closest
+   nodes by embedding similarity (≥ 0.80) are used instead.
+2. **Drop invalidated facts.** Edges whose `invalid_at` has passed are ignored.
+3. **Decay.** `decayed_weight = weight · exp(-days_elapsed / S)`, `S` = the source
+   node's strength (≥ 0.001). Decay is recomputed from `weight` and `created_at`
+   every time and never written back, so it cannot compound.
+4. **Rank.** Each hop costs `-ln(decayed_weight) + 0.05`, so a path's cost is
+   `-ln(product of its weights)` plus a small per-hop penalty: the best path is the
+   one whose links are all strongly remembered, and shorter wins ties. Edges can be
+   walked backwards (+0.25) so "what caused X?" works from X. `score = e^-cost` (0–1).
+5. **Reinforce.** Source nodes get `strength += 0.1` and `access_count += 1`.
+
+Each path is `{path: [nodes], edges: [{id, from_id, to_id, relationship,
+decayed_weight, direction}], total_cost, score}`; `direction` is `forward` or
+`backward`.
 
 ### Uploads
 `/memory/upload` extracts text with `upload.py` (PyMuPDF for PDF, python-docx for Word),
@@ -83,8 +92,9 @@ dropped); `delete` removes the node and its edges.
 - The orchestrating LLM writes Python that runs in a subprocess with the input
   bound to `CONTEXT_DATA`, and may call `llm_ask(data, question)` on slices.
 - Bounded by recursion depth, sub-call count, wall-clock time and token caps.
-- The sandbox is defense-in-depth, not a hardened boundary — read
-  [rlm/security.md](rlm/security.md) before exposing it.
+- Sandboxed code gets no secrets, POSIX resource limits and (on Linux) no network;
+  callers' caps are bounded and concurrency is limited. Not a hardened boundary —
+  read [rlm/security.md](rlm/security.md) before exposing it.
 
 ## Data model
 

@@ -80,11 +80,29 @@ def _edge(
     }
 
 
+@pytest.fixture(autouse=True)
+def _no_real_memory(monkeypatch):
+    """top_paths imports backend.memory when no memory_module is passed: never touch a real store."""
+    import backend
+
+    mock = _make_memory_mock()
+    monkeypatch.setitem(sys.modules, "backend.memory", mock)
+    monkeypatch.setattr(backend, "memory", mock, raising=False)
+    return mock
+
+
 # ===========================================================================
 # Import graph functions AFTER sys.modules patching
 # ===========================================================================
 
-from backend.graph import apply_decay, build_adjacency, dijkstra, top_paths  # noqa: E402
+from backend.graph import (  # noqa: E402
+    apply_decay,
+    build_adjacency,
+    dijkstra,
+    edge_cost,
+    match_source_nodes,
+    top_paths,
+)
 
 
 # ===========================================================================
@@ -377,42 +395,152 @@ class TestTopPaths:
     # ------------------------------------------------------------------
 
     def test_strength_increment_called_for_source_nodes(self):
-        """Req 2.5: update_node_strength must be called for matched source nodes."""
+        """Recall strengthens the matched source nodes."""
         nodes, edges = self._make_graph()
-
         mock_mem = MagicMock()
-        mock_mem.update_node_strength = MagicMock(return_value=None)
-        mock_mem.update_edge_weight = MagicMock(return_value=None)
+        top_paths(nodes, edges, ["gravity"], memory_module=mock_mem)
 
-        with patch.dict(sys.modules, {"backend.memory": mock_mem}):
-            top_paths(nodes, edges, ["gravity"])
+        mock_mem.update_node_strength.assert_called_once()
+        node_id, new_strength, new_access_count = mock_mem.update_node_strength.call_args.args
+        assert node_id == "n1"
+        assert new_strength == pytest.approx(1.1)
+        assert new_access_count == 1
 
-        called_ids = [
-            call.args[0]
-            for call in mock_mem.update_node_strength.call_args_list
+    def test_decayed_weights_are_not_written_back(self):
+        """Decay is computed from weight + created_at each time, so it must never be persisted."""
+        nodes, edges = self._make_graph()
+        mock_mem = MagicMock()
+        top_paths(nodes, edges, ["gravity"], memory_module=mock_mem)
+        mock_mem.update_edge_weight.assert_not_called()
+
+
+# ===========================================================================
+# Retrieval ranking, validity, direction and matching
+# ===========================================================================
+
+
+def _run(nodes, edges, query, **kw):
+    return top_paths(nodes, edges, query, memory_module=MagicMock(), **kw)
+
+
+def _ends(paths):
+    return [p["path"][-1]["content"] for p in paths]
+
+
+class TestRetrievalRanking:
+    def test_fresh_link_outranks_faded_link(self):
+        nodes = [_node("s", content="source"), _node("f", content="fresh"), _node("o", content="old")]
+        edges = [
+            _edge("e1", "s", "o", days_ago=5),   # faded: weight ≈ e^-5
+            _edge("e2", "s", "f", days_ago=0),   # fresh: weight ≈ 1
         ]
-        assert "n1" in called_ids
+        assert _ends(_run(nodes, edges, ["source"]))[0] == "fresh"
 
-        for call in mock_mem.update_node_strength.call_args_list:
-            node_id, new_strength, new_access_count = call.args
-            if node_id == "n1":
-                assert pytest.approx(new_strength, rel=1e-9) == 1.1
-                assert new_access_count == 1
+    def test_strong_two_hop_chain_beats_faded_direct_link(self):
+        nodes = [_node(i, content=i) for i in ("a", "b", "c")]
+        edges = [
+            _edge("ab", "a", "b", days_ago=0),
+            _edge("bc", "b", "c", days_ago=0),
+            _edge("ac", "a", "c", days_ago=10),  # direct but almost forgotten
+        ]
+        paths = _run(nodes, edges, ["a"])
+        to_c = next(p for p in paths if p["path"][-1]["id"] == "c")
+        assert [n["id"] for n in to_c["path"]] == ["a", "b", "c"]
 
-    def test_update_edge_weight_called_for_traversed_edges(self):
-        """Req 2.6: update_edge_weight must be called for edges in paths."""
-        nodes, edges = self._make_graph()
+    def test_shorter_path_wins_between_equally_strong_links(self):
+        nodes = [_node(i, content=i) for i in ("a", "b", "c")]
+        edges = [_edge("ab", "a", "b"), _edge("bc", "b", "c")]
+        paths = _run(nodes, edges, ["a"])
+        assert [len(p["path"]) for p in paths] == [2, 3]
 
-        mock_mem = MagicMock()
-        mock_mem.update_node_strength = MagicMock(return_value=None)
-        mock_mem.update_edge_weight = MagicMock(return_value=None)
+    def test_score_is_between_zero_and_one_and_matches_cost(self):
+        nodes = [_node(i, content=i) for i in ("a", "b")]
+        paths = _run(nodes, [_edge("ab", "a", "b", days_ago=1)], ["a"])
+        p = paths[0]
+        assert 0 < p["score"] <= 1
+        assert p["score"] == pytest.approx(math.exp(-p["total_cost"]))
 
-        with patch.dict(sys.modules, {"backend.memory": mock_mem}):
-            result = top_paths(nodes, edges, ["gravity"])
+    def test_edge_cost_is_monotonic_and_finite(self):
+        assert edge_cost(1.0) < edge_cost(0.5) < edge_cost(0.01) < edge_cost(0.0) < float("inf")
+        assert edge_cost(5.0) == edge_cost(1.0)
 
-        if result:
-            called_ids = [
-                call.args[0]
-                for call in mock_mem.update_edge_weight.call_args_list
-            ]
-            assert len(called_ids) > 0
+    def test_invalidated_edges_are_skipped(self):
+        nodes = [_node(i, content=i) for i in ("person", "boston", "seattle")]
+        old = _edge("e1", "person", "boston")
+        old["invalid_at"] = _iso(1)
+        edges = [old, _edge("e2", "person", "seattle")]
+        assert _ends(_run(nodes, edges, ["person"])) == ["seattle"]
+
+    def test_future_invalidation_is_still_active(self):
+        nodes = [_node(i, content=i) for i in ("a", "b")]
+        e = _edge("ab", "a", "b")
+        e["invalid_at"] = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+        assert _ends(_run(nodes, [e], ["a"])) == ["b"]
+
+    def test_only_invalid_edges_returns_empty(self):
+        nodes = [_node(i, content=i) for i in ("a", "b")]
+        e = _edge("ab", "a", "b")
+        e["invalid_at"] = _iso(0)
+        assert _run(nodes, [e], ["a"]) == []
+
+    def test_backward_traversal_answers_what_caused(self):
+        nodes = [_node("ir", content="industrial revolution"), _node("u", content="urbanization")]
+        paths = _run(nodes, [_edge("e", "ir", "u", relationship="causes")], ["urbanization"])
+        assert _ends(paths) == ["industrial revolution"]
+        assert paths[0]["edges"][0]["direction"] == "backward"
+        assert paths[0]["edges"][0]["relationship"] == "causes"
+
+    def test_forward_preferred_over_backward_at_equal_strength(self):
+        nodes = [_node(i, content=i) for i in ("x", "fwd", "back")]
+        edges = [_edge("e1", "x", "fwd"), _edge("e2", "back", "x")]
+        paths = _run(nodes, edges, ["x"])
+        assert _ends(paths) == ["fwd", "back"]
+        assert paths[0]["edges"][0]["direction"] == "forward"
+
+    def test_explicit_source_ids_bypass_name_matching(self):
+        nodes = [_node(i, content=i) for i in ("a", "b")]
+        paths = _run(nodes, [_edge("ab", "a", "b")], ["nothing matches"], source_ids=["a"])
+        assert _ends(paths) == ["b"]
+
+    def test_unknown_source_ids_are_ignored(self):
+        nodes = [_node(i, content=i) for i in ("a", "b")]
+        assert _run(nodes, [_edge("ab", "a", "b")], [], source_ids=["missing"]) == []
+
+    def test_path_edges_carry_ids_for_highlighting(self):
+        nodes = [_node(i, content=i) for i in ("a", "b")]
+        edge = _run(nodes, [_edge("ab", "a", "b")], ["a"])[0]["edges"][0]
+        assert (edge["id"], edge["from_id"], edge["to_id"]) == ("ab", "a", "b")
+
+
+class TestSourceMatching:
+    def _nodes(self):
+        return [
+            {"id": "1", "content": "James Watt", "aliases": ["J. Watt"]},
+            {"id": "2", "content": "Britain", "aliases": "[\"Great Britain\"]"},
+            {"id": "3", "content": "Microsoft", "aliases": []},
+            {"id": "4", "content": "AI", "aliases": None},
+        ]
+
+    def _match(self, *queries):
+        return match_source_nodes(self._nodes(), list(queries))
+
+    def test_exact_case_and_punctuation_insensitive(self):
+        assert self._match("james watt!") == ["1"]
+
+    def test_whole_word_containment_both_ways(self):
+        assert self._match("watt") == ["1"]
+        assert self._match("Microsoft Corp.") == ["3"]
+
+    def test_matches_aliases_including_json_strings(self):
+        assert self._match("J. Watt") == ["1"]
+        assert self._match("great britain") == ["2"]
+
+    def test_short_terms_need_an_exact_match(self):
+        assert self._match("ai") == ["4"]
+        assert self._match("britai") == []
+
+    def test_no_partial_word_matches(self):
+        assert self._match("soft") == []
+
+    def test_empty_queries(self):
+        assert self._match("", "  ") == []
