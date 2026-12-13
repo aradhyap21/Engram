@@ -1,0 +1,733 @@
+/* ==========================================================================
+   Engram — graph workspace
+   Plain JavaScript. Talks to the FastAPI backend; draws the graph with
+   Cytoscape.js (vendor/cytoscape). No build step.
+   ========================================================================== */
+'use strict';
+
+/* ───────────────────────── Config & helpers ───────────────────────── */
+
+const STORAGE_KEY = 'engram.apiBase';
+const HEALTH_INTERVAL_MS = 15000;
+const DAY_MS = 86400000;
+
+let apiBase = (localStorage.getItem(STORAGE_KEY) ||
+  (location.protocol.startsWith('http') && location.port === '8000' ? location.origin : 'http://localhost:8000')
+).replace(/\/+$/, '');
+
+const $ = (sel) => document.querySelector(sel);
+
+function esc(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+const plural = (n, one, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+class ApiError extends Error {
+  constructor(message, network = false) { super(message); this.network = network; }
+}
+
+async function api(path, { method = 'GET', json, form } = {}) {
+  let res;
+  try {
+    res = await fetch(apiBase + path, {
+      method,
+      headers: json ? { 'Content-Type': 'application/json' } : undefined,
+      body: json ? JSON.stringify(json) : form,
+    });
+  } catch {
+    throw new ApiError(`Can't reach the API at ${apiBase}.`, true);
+  }
+  let data = null;
+  try { data = await res.json(); } catch { /* empty or non-JSON body */ }
+  if (!res.ok || data?.error) {
+    let msg = data?.error || `Request failed (${res.status}).`;
+    if (Array.isArray(data?.detail)) msg = data.detail.map((d) => d.msg).join('; ');
+    else if (typeof data?.detail === 'string') msg = data.detail;
+    throw new ApiError(msg);
+  }
+  return data;
+}
+
+function toast(message, kind = '') {
+  const t = document.createElement('div');
+  t.className = `toast ${kind}`;
+  t.textContent = message;
+  $('#toasts').append(t);
+  setTimeout(() => t.remove(), 4500);
+}
+
+function busy(btn, on, label = 'Working…') {
+  if (on) {
+    btn.dataset.html = btn.innerHTML;
+    btn.innerHTML = `<span class="spinner" aria-hidden="true"></span>${esc(label)}`;
+  } else if (btn.dataset.html) {
+    btn.innerHTML = btn.dataset.html;
+  }
+  btn.disabled = on;
+}
+
+function errorHtml(err) {
+  return `<div class="error-card" role="alert"><strong>${err.network ? 'API unreachable' : 'Something went wrong'}</strong>${esc(err.message)}</div>`;
+}
+
+/* ───────────────────────── API status & settings ───────────────────────── */
+
+let online = false;
+
+async function checkHealth() {
+  const dot = $('#api-dot');
+  try {
+    const res = await fetch(`${apiBase}/health`, { cache: 'no-store' });
+    online = res.ok && (await res.json())?.status === 'ok';
+  } catch {
+    online = false;
+  }
+  dot.dataset.state = online ? 'online' : 'offline';
+  $('#api-text').textContent = online ? 'API online' : 'API offline';
+  $('#api-host').textContent = `· ${apiBase.replace(/^https?:\/\//, '')}`;
+  return online;
+}
+
+function initSettings() {
+  const dialog = $('#settings');
+  const input = $('#api-base');
+  $('#api-pill').addEventListener('click', () => { input.value = apiBase; dialog.showModal(); });
+  $('#settings-cancel').addEventListener('click', () => dialog.close());
+  $('#settings-form').addEventListener('submit', async () => {
+    apiBase = input.value.trim().replace(/\/+$/, '');
+    localStorage.setItem(STORAGE_KEY, apiBase);
+    toast(`Connecting to ${apiBase}…`);
+    if (await checkHealth()) { await loadGraph(); loadReview(); }
+    else showOverlay('offline');
+  });
+  setInterval(checkHealth, HEALTH_INTERVAL_MS);
+}
+
+/* ───────────────────────── Tool tabs ───────────────────────── */
+
+const TOOLS = ['store', 'ask', 'deep', 'review'];
+
+function showTool(name) {
+  for (const t of TOOLS) {
+    const on = t === name;
+    $(`#tab-${t}`).setAttribute('aria-selected', String(on));
+    $(`#tab-${t}`).tabIndex = on ? 0 : -1;
+    $(`#panel-${t}`).hidden = !on;
+  }
+  if (name === 'review') loadReview();
+  if (name !== 'ask') clearHighlight();
+}
+
+function initTabs() {
+  document.querySelectorAll('.tool-tab').forEach((tab) => {
+    tab.addEventListener('click', () => showTool(tab.dataset.tool));
+    tab.addEventListener('keydown', (e) => {
+      const i = TOOLS.indexOf(tab.dataset.tool);
+      const next = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+      if (next) {
+        const t = TOOLS[(i + next + TOOLS.length) % TOOLS.length];
+        showTool(t);
+        $(`#tab-${t}`).focus();
+      }
+    });
+  });
+  $('#stat-review-btn').addEventListener('click', () => showTool('review'));
+}
+
+/* ───────────────────────── Graph ───────────────────────── */
+
+const TYPE_COLORS = {
+  event: '#22d3ee', concept: '#a78bfa', invention: '#f0abfc', person: '#93c5fd',
+  place: '#93c5fd', organization: '#fcd34d', entity: '#a78bfa',
+};
+const FALLBACK_COLORS = ['#5eead4', '#fda4af', '#c4b5fd', '#7dd3fc', '#fde68a', '#bef264'];
+const typeColor = (type) => {
+  const t = (type || 'entity').toLowerCase();
+  if (TYPE_COLORS[t]) return TYPE_COLORS[t];
+  let h = 0;
+  for (const ch of t) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return FALLBACK_COLORS[h % FALLBACK_COLORS.length];
+};
+
+const graphState = { nodes: new Map(), edges: [], hiddenTypes: new Set(), selected: null, highlighted: false };
+let cy = null;
+
+function initCy() {
+  cy = cytoscape({
+    container: $('#cy'),
+    minZoom: 0.1,
+    maxZoom: 4,
+    boxSelectionEnabled: false,
+    style: [
+      { selector: 'node', style: {
+        'background-color': 'data(color)', 'background-opacity': 'data(alpha)',
+        width: 'data(size)', height: 'data(size)',
+        'underlay-color': 'data(color)', 'underlay-opacity': 'data(glow)', 'underlay-padding': 'data(glowPad)', 'underlay-shape': 'ellipse',
+        label: 'data(label)', color: '#c7d2e3', 'font-family': 'Inter, sans-serif', 'font-size': 11,
+        'text-valign': 'bottom', 'text-margin-y': 5, 'text-max-width': 140, 'text-wrap': 'ellipsis',
+        'text-background-color': '#070b14', 'text-background-opacity': 0.75, 'text-background-padding': 2, 'text-background-shape': 'roundrectangle',
+        'min-zoomed-font-size': 7,
+      } },
+      { selector: 'edge', style: {
+        width: 1.3, 'line-color': '#a78bfa', 'line-opacity': 'data(alpha)', 'curve-style': 'bezier',
+        'target-arrow-shape': 'triangle', 'target-arrow-color': '#a78bfa', 'arrow-scale': 0.7,
+        label: 'data(label)', 'font-family': 'JetBrains Mono, monospace', 'font-size': 9, color: '#a9b6cc',
+        'text-rotation': 'autorotate', 'text-background-color': '#070b14', 'text-background-opacity': 0.8, 'text-background-padding': 1,
+        'min-zoomed-font-size': 9,
+      } },
+      { selector: 'edge.invalid', style: { 'line-style': 'dashed', 'line-color': '#f87171', 'target-arrow-color': '#f87171', 'line-opacity': 0.8, color: '#f87171' } },
+      { selector: '.faded', style: { opacity: 0.12 } },
+      { selector: 'node.path', style: { 'background-color': '#22d3ee', 'background-opacity': 1, 'underlay-color': '#22d3ee', 'underlay-opacity': 0.45, color: '#ffffff' } },
+      { selector: 'edge.path', style: { 'line-color': '#22d3ee', 'target-arrow-color': '#22d3ee', width: 3, 'line-opacity': 1, color: '#67e8f9', 'z-index': 10, 'min-zoomed-font-size': 4 } },
+      { selector: 'node.match', style: { 'border-width': 2, 'border-color': '#22d3ee' } },
+      { selector: 'node.sel', style: { 'border-width': 3, 'border-color': '#ffffff', color: '#ffffff', 'font-weight': 600, 'z-index': 20 } },
+      { selector: '.hidden', style: { display: 'none' } },
+    ],
+  });
+  cy.on('tap', 'node', (e) => selectNode(e.target.id()));
+  cy.on('tap', (e) => { if (e.target === cy) selectNode(null); });
+}
+
+const FIT_MAX_ZOOM = 1.15;
+
+/** Fit `eles` in view without zooming in further than FIT_MAX_ZOOM. */
+function fitView(eles, padding = 50, duration = 400) {
+  if (!eles || !eles.length) return;
+  const bb = eles.boundingBox();
+  const zoom = clamp(Math.min((cy.width() - 2 * padding) / Math.max(bb.w, 1), (cy.height() - 2 * padding) / Math.max(bb.h, 1)),
+    cy.minZoom(), FIT_MAX_ZOOM);
+  const pan = { x: cy.width() / 2 - zoom * (bb.x1 + bb.w / 2), y: cy.height() / 2 - zoom * (bb.y1 + bb.h / 2) };
+  if (duration) cy.animate({ zoom, pan, duration });
+  else cy.viewport({ zoom, pan });
+}
+
+function toElements(data) {
+  const strengths = data.nodes.map((n) => Number(n.strength) || 1);
+  const lo = Math.min(...strengths, 1);
+  const hi = Math.max(...strengths, 1);
+  const els = [];
+  for (const n of data.nodes) {
+    const s = hi > lo ? ((Number(n.strength) || 1) - lo) / (hi - lo) : 0.6;
+    const k = 0.25 + 0.75 * s;
+    els.push({ group: 'nodes', data: {
+      id: n.id, label: n.content || '(unnamed)', type: (n.entity_type || 'entity').toLowerCase(), color: typeColor(n.entity_type),
+      size: Math.round(16 + 20 * k), alpha: +(0.45 + 0.55 * k).toFixed(2), glow: +(0.12 + 0.38 * k).toFixed(2), glowPad: Math.round(3 + 11 * k),
+    } });
+  }
+  for (const e of data.edges) {
+    if (!graphState.nodes.has(e.from_id) || !graphState.nodes.has(e.to_id)) continue;
+    els.push({ group: 'edges', classes: e.invalid_at ? 'invalid' : '', data: {
+      id: e.id, source: e.from_id, target: e.to_id, label: e.relationship || 'related',
+      alpha: +clamp(0.2 + 0.8 * (Number(e.decayed_weight) || 0), 0.2, 1).toFixed(2),
+    } });
+  }
+  return els;
+}
+
+function showOverlay(kind, message) {
+  const o = $('#graph-overlay');
+  if (!kind) { o.hidden = true; o.innerHTML = ''; return; }
+  o.hidden = false;
+  if (kind === 'empty') {
+    o.innerHTML = `<h3>nothing remembered yet</h3><p>Store some text or a document on the left and it will appear here.</p>`;
+  } else if (kind === 'offline') {
+    o.innerHTML = `<h3>can't reach your memory</h3>
+      <p>No API at <code>${esc(apiBase)}</code>. Start it with <code>uvicorn backend.main:app --port 8000</code>.</p>
+      <div class="row"><button class="btn primary" id="ov-retry">Retry</button><button class="btn ghost" id="ov-settings">Change address</button></div>`;
+    $('#ov-retry').onclick = async () => { if (await checkHealth()) { await loadGraph(); loadReview(); } else toast('Still offline.', 'error'); };
+    $('#ov-settings').onclick = () => $('#api-pill').click();
+  } else {
+    o.innerHTML = `<h3>something went wrong</h3><p>${esc(message)}</p>`;
+  }
+}
+
+function updateStats() {
+  $('#stat-nodes').textContent = graphState.nodes.size.toLocaleString();
+  $('#stat-edges').textContent = graphState.edges.length.toLocaleString();
+}
+
+function buildTypeChips() {
+  const counts = new Map();
+  for (const n of graphState.nodes.values()) {
+    const t = (n.entity_type || 'entity').toLowerCase();
+    counts.set(t, (counts.get(t) || 0) + 1);
+  }
+  const box = $('#type-chips');
+  box.innerHTML = counts.size < 2 ? '' : [...counts].sort((a, b) => b[1] - a[1]).map(([t, c]) =>
+    `<button type="button" class="chip" data-type="${esc(t)}" aria-pressed="${!graphState.hiddenTypes.has(t)}"><i style="background:${typeColor(t)}"></i>${esc(t)} <span class="mono">${c}</span></button>`
+  ).join('');
+  box.querySelectorAll('.chip').forEach((chip) => chip.addEventListener('click', () => {
+    const t = chip.dataset.type;
+    graphState.hiddenTypes.has(t) ? graphState.hiddenTypes.delete(t) : graphState.hiddenTypes.add(t);
+    chip.setAttribute('aria-pressed', String(!graphState.hiddenTypes.has(t)));
+    applyTypeFilter();
+  }));
+}
+
+function applyTypeFilter() {
+  cy.nodes().forEach((n) => n.toggleClass('hidden', graphState.hiddenTypes.has(n.data('type'))));
+}
+
+async function loadGraph({ focusIds = [] } = {}) {
+  let data;
+  try {
+    data = await api('/graph');
+  } catch (err) {
+    if (err.network) showOverlay('offline'); else showOverlay('error', err.message);
+    return false;
+  }
+  const previous = new Map(cy.nodes().map((n) => [n.id(), { ...n.position() }]));
+  graphState.nodes = new Map(data.nodes.map((n) => [n.id, n]));
+  graphState.edges = data.edges;
+
+  cy.batch(() => {
+    cy.elements().remove();
+    cy.add(toElements(data));
+    cy.nodes().forEach((n) => { if (previous.has(n.id())) n.position(previous.get(n.id())); });
+  });
+  applyTypeFilter();
+  buildTypeChips();
+  updateStats();
+  showOverlay(data.nodes.length ? null : 'empty');
+
+  if (data.nodes.length) {
+    const fresh = previous.size === 0;
+    const layout = cy.layout({
+      name: 'cose', animate: false, randomize: fresh, fit: false,
+      nodeRepulsion: () => 400000, idealEdgeLength: () => 110, nodeOverlap: 40, gravity: 0.3,
+      componentSpacing: 120, numIter: 1500,
+    });
+    layout.one('layoutstop', () => {
+      const focus = cy.nodes().filter((n) => focusIds.includes(n.id()));
+      if (focus.length) fitView(focus.closedNeighborhood(), 80, 500);
+      else if (fresh) fitView(cy.elements(':visible'), 50, 0);
+    });
+    layout.run();
+  }
+  if (graphState.selected && !graphState.nodes.has(graphState.selected)) selectNode(null);
+  else if (graphState.selected) selectNode(graphState.selected, { center: false });
+  return true;
+}
+
+function initGraphToolbar() {
+  $('#zoom-in').onclick = () => cy.zoom({ level: cy.zoom() * 1.25, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } });
+  $('#zoom-out').onclick = () => cy.zoom({ level: cy.zoom() / 1.25, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } });
+  $('#zoom-fit').onclick = () => fitView(cy.elements(':visible'), 50, 300);
+  $('#graph-refresh').onclick = async () => { if (await loadGraph()) toast('Graph reloaded.'); };
+
+  const search = $('#graph-search');
+  search.addEventListener('input', () => {
+    const q = search.value.trim().toLowerCase();
+    cy.batch(() => {
+      cy.elements().removeClass('match faded');
+      if (!q) return;
+      const hits = cy.nodes().filter((n) => {
+        const node = graphState.nodes.get(n.id());
+        return [node.content, ...(node.aliases || [])].some((s) => String(s || '').toLowerCase().includes(q));
+      });
+      hits.addClass('match');
+      cy.elements().not(hits.closedNeighborhood()).addClass('faded');
+    });
+  });
+  search.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const first = cy.nodes('.match').first();
+    if (first.length) selectNode(first.id());
+  });
+}
+
+/* ───────────────────────── Path highlighting ───────────────────────── */
+
+function highlightPaths(paths) {
+  clearHighlight();
+  const nodeIds = new Set();
+  const edges = cy.collection();
+  for (const p of paths) {
+    const ids = (p.path || []).map((n) => n.id);
+    ids.forEach((id) => nodeIds.add(id));
+    for (let i = 0; i < ids.length - 1; i++) {
+      edges.merge(cy.edges().filter((e) => e.data('source') === ids[i] && e.data('target') === ids[i + 1]));
+    }
+  }
+  const nodes = cy.nodes().filter((n) => nodeIds.has(n.id()));
+  if (!nodes.length) return;
+  graphState.highlighted = true;
+  cy.batch(() => {
+    cy.elements().addClass('faded');
+    nodes.union(edges).removeClass('faded').addClass('path');
+  });
+  fitView(nodes, 90, 450);
+}
+
+function clearHighlight() {
+  if (!cy || !graphState.highlighted) return;
+  graphState.highlighted = false;
+  cy.elements().removeClass('path faded');
+}
+
+/* ───────────────────────── Node detail ───────────────────────── */
+
+function ageDays(iso) {
+  const t = Date.parse(iso || '');
+  return Number.isFinite(t) ? Math.max(0, (Date.now() - t) / DAY_MS) : null;
+}
+const fmtAge = (d) => d == null ? 'unknown' : d < 1 ? `${Math.max(1, Math.round(d * 24))} h` : `${d.toFixed(d < 10 ? 1 : 0)} days`;
+
+function curveSvg(S, points, label) {
+  const maxT = clamp(Math.ceil(Math.max(7, ...points.map((p) => p.t * 1.2))), 7, 365);
+  const X = (t) => 24 + (t / maxT) * 226;
+  const Y = (r) => 92 - r * 80;
+  let d = '';
+  for (let i = 0; i <= 60; i++) {
+    const t = (i / 60) * maxT;
+    d += `${i ? 'L' : 'M'}${X(t).toFixed(1)},${Y(Math.exp(-t / S)).toFixed(1)} `;
+  }
+  const dots = points.map((p) =>
+    `<circle cx="${X(p.t).toFixed(1)}" cy="${Y(p.r).toFixed(1)}" r="3.5" fill="${p.invalid ? '#f87171' : '#fbbf24'}"><title>${esc(p.label)}: ${Math.round(p.r * 100)}% after ${esc(fmtAge(p.t))}</title></circle>`
+  ).join('');
+  return `<svg class="curve" viewBox="0 0 260 108" role="img" aria-label="${esc(label)}">
+    <line x1="24" y1="92" x2="252" y2="92" stroke="#1f2b42"/><line x1="24" y1="10" x2="24" y2="92" stroke="#1f2b42"/>
+    <text x="4" y="15" fill="#8b9bb4" font-size="8" font-family="JetBrains Mono, monospace">1.0</text>
+    <path d="${d}L250,92 L24,92 Z" fill="#22d3ee" fill-opacity=".08"/>
+    <path d="${d}" fill="none" stroke="#22d3ee" stroke-width="2"/>${dots}
+    <text x="24" y="104" fill="#8b9bb4" font-size="8" font-family="JetBrains Mono, monospace">0d</text>
+    <text x="250" y="104" fill="#8b9bb4" font-size="8" font-family="JetBrains Mono, monospace" text-anchor="end">${maxT}d</text>
+  </svg>`;
+}
+
+function selectNode(id, { center = true } = {}) {
+  cy.nodes('.sel').removeClass('sel');
+  graphState.selected = id;
+  const body = $('#detail-body');
+  if (!id || !graphState.nodes.has(id)) {
+    graphState.selected = null;
+    body.hidden = true;
+    $('#detail-empty').hidden = false;
+    return;
+  }
+  const node = graphState.nodes.get(id);
+  const cyNode = cy.getElementById(id);
+  cyNode.addClass('sel');
+  if (center) cy.animate({ center: { eles: cyNode }, duration: 300 });
+
+  const S = Math.max(0.001, Number(node.strength) || 1);
+  const name = (nid) => graphState.nodes.get(nid)?.content || 'unknown';
+  const out = graphState.edges.filter((e) => e.from_id === id);
+  const inc = graphState.edges.filter((e) => e.to_id === id);
+  const points = out.map((e) => {
+    const t = ageDays(e.created_at) ?? 0;
+    return { t, r: Math.exp(-t / S), invalid: !!e.invalid_at, label: `${e.relationship} → ${name(e.to_id)}` };
+  });
+  const active = points.filter((p) => !p.invalid);
+  const retention = active.length ? `${Math.round((active.reduce((a, p) => a + p.r, 0) / active.length) * 100)}%` : '—';
+  const color = typeColor(node.entity_type);
+
+  const link = (e, dir) => {
+    const other = dir === 'out' ? e.to_id : e.from_id;
+    const rel = `<span class="rel${e.invalid_at ? ' invalid' : ''}">${dir === 'in' ? '← ' : ''}${esc(e.relationship || 'related')}${e.invalid_at ? ' ✕' : ''}</span>`;
+    const w = e.invalid_at ? 'invalid' : (Number(e.decayed_weight) || 0).toFixed(2);
+    return `<li>${rel} <button type="button" data-node="${esc(other)}">${esc(name(other))}</button><span class="w">${w}</span></li>`;
+  };
+
+  body.innerHTML = `
+    <div>
+      <div class="eyebrow" style="margin:0">Node${node.pending_review ? ' · <span style="color:var(--amber)">needs review</span>' : ''}</div>
+      <h2 class="detail-title">${esc(node.content)}</h2>
+      <span class="type-pill" style="color:${color};border-color:${color}55">${esc(node.entity_type || 'entity')}</span>
+    </div>
+    <div class="stat-grid three">
+      <div class="stat"><b>${S.toFixed(1)}</b><span>strength</span></div>
+      <div class="stat"><b>${(node.access_count || 0).toLocaleString()}</b><span>recalls</span></div>
+      <div class="stat"><b>${retention}</b><span>link retention</span></div>
+    </div>
+    <div>
+      <div class="row between small muted" style="margin-bottom:8px"><span>Forgetting curve</span><span class="mono">R = e^(−t/S)</span></div>
+      ${curveSvg(S, points, `Forgetting curve for ${node.content}`)}
+      <p class="small muted" style="margin-top:6px">Dots are this node's outgoing links at their current age. Each recall adds 0.1 to strength, flattening the curve.</p>
+    </div>
+    ${node.aliases?.length ? `<div><div class="small muted" style="margin-bottom:6px">Aliases</div><div class="aliases">${node.aliases.map((a) => `<span class="alias">${esc(a)}</span>`).join('')}</div></div>` : ''}
+    <div>
+      <div class="small muted" style="margin-bottom:4px">Connections · ${out.length + inc.length}</div>
+      <ul class="links">${out.map((e) => link(e, 'out')).join('')}${inc.map((e) => link(e, 'in')).join('') || ''}</ul>
+      ${out.length + inc.length ? '' : '<p class="small muted">No connections yet.</p>'}
+    </div>
+    <p class="small muted mono">stored ${esc(fmtAge(ageDays(node.created_at)))} ago</p>`;
+  body.querySelectorAll('[data-node]').forEach((b) => b.addEventListener('click', () => selectNode(b.dataset.node)));
+  $('#detail-empty').hidden = true;
+  body.hidden = false;
+}
+
+/* ───────────────────────── Store ───────────────────────── */
+
+function addRecent(title, meta) {
+  const list = $('#recent');
+  list.querySelector('.muted')?.remove();
+  const li = document.createElement('li');
+  li.className = 'recent-item';
+  li.innerHTML = `<p title="${esc(title)}">${esc(title)}</p><div class="meta">${esc(meta)} · just now</div>`;
+  list.prepend(li);
+}
+
+async function storeText(text, label) {
+  const r = await api('/memory', { method: 'POST', json: { text } });
+  addRecent(label || text, `+${r.nodes_stored} nodes · +${r.edges_stored} edges`);
+  toast(`Stored ${plural(r.nodes_stored, 'node')} and ${plural(r.edges_stored, 'edge')}.`);
+  await loadGraph({ focusIds: r.node_ids || [] });
+}
+
+async function storeFile(file) {
+  const btn = $('#store-submit');
+  const name = file.name.toLowerCase();
+  busy(btn, true, `Reading ${file.name}…`);
+  try {
+    if (/\.(txt|md)$/.test(name)) {
+      const text = (await file.text()).trim();
+      if (!text) throw new ApiError('That file is empty.');
+      await storeText(text, file.name);
+    } else if (/\.(pdf|docx?)$/.test(name)) {
+      const form = new FormData();
+      form.append('file', file);
+      const r = await api('/memory/upload', { method: 'POST', form });
+      const failed = r.chunks_failed ? ` · ${r.chunks_failed} failed` : '';
+      addRecent(file.name, `${plural(r.chunks, 'chunk')} · +${r.nodes_stored} nodes · +${r.edges_stored} edges${failed}`);
+      toast(`Stored ${file.name}: ${plural(r.nodes_stored, 'node')} from ${plural(r.chunks, 'chunk')}.`);
+      await loadGraph({ focusIds: r.node_ids || [] });
+    } else {
+      throw new ApiError('Use a PDF, Word (.docx), .txt or .md file.');
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    busy(btn, false);
+  }
+}
+
+function initStore() {
+  const form = $('#store-form');
+  const text = $('#store-text');
+  const zone = $('#dropzone');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const value = text.value.trim();
+    if (!value) { toast('Type something to store, or drop a file.', 'error'); text.focus(); return; }
+    const btn = $('#store-submit');
+    busy(btn, true, 'Storing…');
+    try {
+      await storeText(value);
+      text.value = '';
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      busy(btn, false);
+    }
+  });
+  text.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) form.requestSubmit(); });
+  $('#store-file').addEventListener('change', (e) => { const f = e.target.files?.[0]; if (f) storeFile(f); e.target.value = ''; });
+  ['dragenter', 'dragover'].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.remove('drag'); }));
+  zone.addEventListener('drop', (e) => { const f = e.dataTransfer?.files?.[0]; if (f) storeFile(f); });
+}
+
+/* ───────────────────────── Ask ───────────────────────── */
+
+function pathListHtml(paths) {
+  return `<ol class="paths">${paths.map((p, i) => {
+    const chain = (p.path || []).map((n, j) =>
+      `${j ? ` <span class="rel">${esc(p.edges?.[j - 1]?.relationship || 'related')}</span> ` : ''}${esc(n.content)}`).join('');
+    return `<li class="path-item" data-i="${i}" tabindex="0"><span class="rank">${i + 1}</span><span>${chain}</span><span class="cost">${(Number(p.total_cost) || 0).toFixed(2)}</span></li>`;
+  }).join('')}</ol>`;
+}
+
+function bindPathList(box, paths) {
+  box.querySelectorAll('.path-item').forEach((li) => {
+    const pick = () => {
+      const on = !li.classList.contains('active');
+      box.querySelectorAll('.path-item').forEach((x) => x.classList.remove('active'));
+      if (on) { li.classList.add('active'); highlightPaths([paths[+li.dataset.i]]); }
+      else highlightPaths(paths);
+    };
+    li.addEventListener('click', pick);
+    li.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } });
+  });
+}
+
+function initAsk() {
+  const form = $('#ask-form');
+  const out = $('#ask-result');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const q = $('#ask-query').value.trim();
+    if (!q) { $('#ask-query').focus(); return; }
+    const mode = e.submitter?.dataset.mode || 'retrieve';
+    const btn = mode === 'retrieve' ? $('#ask-retrieve') : $('#ask-synth');
+    const other = mode === 'retrieve' ? $('#ask-synth') : $('#ask-retrieve');
+    busy(btn, true, mode === 'retrieve' ? 'Searching…' : 'Thinking…');
+    other.disabled = true;
+    clearHighlight();
+    try {
+      const data = await api(`/memory/${mode === 'retrieve' ? 'retrieve' : 'synthesize'}?query=${encodeURIComponent(q)}`);
+      const paths = data.paths || [];
+      const insight = mode === 'synthesize'
+        ? `<div class="result-card"><div class="eyebrow">Insight</div><p>${esc(data.insight || 'No insight returned.')}</p><div class="meta">from ${plural(data.paths_used ?? paths.length, 'path')}</div></div>`
+        : '';
+      out.innerHTML = insight + (paths.length
+        ? `<div class="row between small muted"><span>${plural(paths.length, 'path')} · click one to isolate it</span><button type="button" class="btn ghost sm" id="ask-clear">Clear</button></div>${pathListHtml(paths)}`
+        : (mode === 'retrieve' ? `<p class="small muted">No connected memories found for “${esc(q)}”. Try other wording, or store related text first.</p>` : ''));
+      if (paths.length) {
+        bindPathList(out, paths);
+        highlightPaths(paths);
+        $('#ask-clear').onclick = () => { clearHighlight(); out.querySelectorAll('.path-item').forEach((x) => x.classList.remove('active')); };
+      }
+      // Retrieval strengthens what it touched, so refresh brightness quietly.
+      loadGraph().then(() => paths.length && highlightPaths(paths));
+    } catch (err) {
+      out.innerHTML = errorHtml(err);
+    } finally {
+      busy(btn, false);
+      other.disabled = false;
+    }
+  });
+}
+
+/* ───────────────────────── Deep query (RLM) ───────────────────────── */
+
+function initDeep() {
+  const ctx = $('#deep-context');
+  const count = () => { $('#deep-count').textContent = `${ctx.value.length.toLocaleString()} characters`; };
+  ctx.addEventListener('input', count);
+  $('#deep-file').addEventListener('change', async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    ctx.value = await f.text();
+    count();
+    toast(`Loaded ${f.name}`);
+    e.target.value = '';
+  });
+  const cap = (id, parse = parseInt) => { const v = parse($(id).value, 10); return Number.isFinite(v) && v > 0 ? v : undefined; };
+
+  $('#deep-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const query = $('#deep-query').value.trim();
+    if (!ctx.value.trim()) { toast('Add some context for the model to read.', 'error'); ctx.focus(); return; }
+    if (!query) { $('#deep-query').focus(); return; }
+    const btn = $('#deep-submit');
+    const out = $('#deep-result');
+    busy(btn, true, 'Running…');
+    out.innerHTML = '';
+    try {
+      const d = await api('/rlm/query', { method: 'POST', json: {
+        context: ctx.value, query,
+        max_recursion_depth: cap('#cap-depth'), max_total_llm_subcalls: cap('#cap-calls'),
+        max_wall_clock_seconds: cap('#cap-secs', parseFloat), max_total_tokens: cap('#cap-tokens'),
+      } });
+      const s = d.stats || {};
+      out.innerHTML = `
+        <div class="result-card violet"><div class="eyebrow">Answer</div><p>${esc(d.answer || 'No answer returned.')}</p></div>
+        ${s.capped ? '<div class="notice">A limit was reached before the model finished, so this answer may be incomplete.</div>' : ''}
+        <div class="stat-grid">
+          <div class="stat"><b>${(s.subcalls_made || 0).toLocaleString()}</b><span>sub-calls</span></div>
+          <div class="stat"><b>${(s.recursion_depth_reached || 0).toLocaleString()}</b><span>depth</span></div>
+          <div class="stat"><b>${(s.tokens_used || 0).toLocaleString()}</b><span>tokens (est.)</span></div>
+          <div class="stat"><b>${(Number(s.elapsed_seconds) || 0).toFixed(1)}s</b><span>elapsed</span></div>
+        </div>`;
+    } catch (err) {
+      out.innerHTML = errorHtml(err);
+    } finally {
+      busy(btn, false);
+    }
+  });
+}
+
+/* ───────────────────────── Review queue ───────────────────────── */
+
+function setReviewCount(n) {
+  $('#stat-review').textContent = n == null ? '–' : n.toLocaleString();
+  const badge = $('#review-count');
+  badge.hidden = !n;
+  badge.textContent = n || '';
+}
+
+async function loadReview() {
+  const list = $('#review-list');
+  let items;
+  try {
+    items = (await api('/review')).items || [];
+  } catch (err) {
+    if (!$('#panel-review').hidden) list.innerHTML = errorHtml(err);
+    return;
+  }
+  setReviewCount(items.length);
+  if (!items.length) {
+    list.innerHTML = '<p class="small muted">All clear. Nothing needs review.</p>';
+    return;
+  }
+  list.innerHTML = items.map((it) => `
+    <div class="review-card" data-id="${esc(it.id)}">
+      <div><div class="name">“${esc(it.content)}”</div>${it.source_mention ? `<div class="src">from: ${esc(it.source_mention)}</div>` : ''}</div>
+      ${it.candidates.length ? `<div class="small muted">Closest matches</div>
+        ${it.candidates.map((c, i) => `<label class="cand"><input type="radio" name="t-${esc(it.id)}" value="${esc(c.id)}" ${i ? '' : 'checked'}>${esc(c.content)} <span class="muted small">${esc(c.entity_type || '')}</span><span class="sim">${c.similarity.toFixed(2)}</span></label>`).join('')}`
+        : '<div class="small muted">No similar entities found.</div>'}
+      <div class="row">
+        ${it.candidates.length ? '<button type="button" class="btn amber" data-act="merge">Merge</button>' : ''}
+        <button type="button" class="btn ghost" data-act="keep">Keep separate</button>
+        <button type="button" class="btn danger" data-act="delete">Delete</button>
+      </div>
+    </div>`).join('');
+
+  list.querySelectorAll('.review-card').forEach((card) => {
+    card.querySelectorAll('[data-act]').forEach((btn) => btn.addEventListener('click', async () => {
+      const action = btn.dataset.act;
+      const id = card.dataset.id;
+      const target = card.querySelector('input[type="radio"]:checked')?.value;
+      if (action === 'delete' && !confirm('Delete this entity and its connections?')) return;
+      busy(btn, true, '…');
+      try {
+        await api(`/review/${encodeURIComponent(id)}`, { method: 'POST', json: { action, target_id: action === 'merge' ? target : undefined } });
+        card.remove();
+        toast(action === 'merge' ? 'Merged.' : action === 'keep' ? 'Kept as a separate entity.' : 'Deleted.');
+        await loadGraph();
+        loadReview();
+      } catch (err) {
+        toast(err.message, 'error');
+        busy(btn, false);
+      }
+    }));
+  });
+}
+
+/* ───────────────────────── Boot ───────────────────────── */
+
+async function boot() {
+  const L = window.EngramLoader;
+  initTabs();
+  initSettings();
+  initStore();
+  initAsk();
+  initDeep();
+  initGraphToolbar();
+  L.progress(15, 'tracing nodes');
+
+  if (typeof cytoscape !== 'function') {
+    L.finish('graph library missing');
+    showOverlay('error', 'The graph library did not load (vendor/cytoscape/cytoscape.min.js).');
+    return;
+  }
+  initCy();
+
+  const ok = await checkHealth();
+  L.progress(40, ok ? 'redrawing connections' : 'API offline');
+  if (!ok) {
+    showOverlay('offline');
+    L.finish('API offline');
+    return;
+  }
+  await loadGraph();
+  L.progress(80, 'applying forgetting curve');
+  await loadReview();
+  L.finish('waking the graph', () => cy.resize());
+}
+
+boot();

@@ -9,7 +9,11 @@ Run from the repository root:
 """
 
 import os
-from fastapi import FastAPI, HTTPException
+import re
+from typing import Literal
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -89,6 +93,11 @@ app.include_router(rlm_router, prefix="/rlm")
 
 class MemoryRequest(BaseModel):
     text: str
+
+
+class ReviewDecision(BaseModel):
+    action: Literal["keep", "merge", "delete"]
+    target_id: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +287,19 @@ def health_check():
 # ---------------------------------------------------------------------------
 
 
+def _ingest_text(text: str) -> dict:
+    """Run the full ingestion pipeline on *text* and return storage counts."""
+    extraction = ai.extract_entities(text)
+    stored_nodes = _upsert_entities(extraction.get("entities", []), text)
+    content_to_id: dict[str, str] = {n["content"]: n["id"] for n in stored_nodes}
+    edges_stored = _insert_relationships(extraction.get("relationships", []), content_to_id, text)
+    return {
+        "nodes_stored": len(stored_nodes),
+        "edges_stored": edges_stored,
+        "node_ids": [n["id"] for n in stored_nodes],
+    }
+
+
 @app.post("/memory")
 def store_memory(request: MemoryRequest):
     """
@@ -293,21 +315,86 @@ def store_memory(request: MemoryRequest):
         )
 
     try:
-        extraction = ai.extract_entities(request.text)
-        stored_nodes = _upsert_entities(extraction.get("entities", []), request.text)
-        content_to_id: dict[str, str] = {n["content"]: n["id"] for n in stored_nodes}
-        edges_stored = _insert_relationships(extraction.get("relationships", []), content_to_id, request.text)
-        return {
-            "nodes_stored": len(stored_nodes),
-            "edges_stored": edges_stored,
-            "node_ids": [n["id"] for n in stored_nodes],
-        }
+        return _ingest_text(request.text)
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": f"Entity extraction failed: {exc}"})
     except RuntimeError as exc:
         return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
     except Exception as exc:
         return JSONResponse(status_code=500, content={"error": f"Unexpected error: {exc}"})
+
+
+# ---------------------------------------------------------------------------
+# POST /memory/upload  (store a PDF / Word document)
+# ---------------------------------------------------------------------------
+
+CHUNK_SIZE = 3000  # characters per LLM extraction call
+
+
+def _chunk_text(text: str, size: int = CHUNK_SIZE) -> list[str]:
+    """Split *text* into chunks of at most ~*size* characters on sentence boundaries."""
+    sentences = re.split(r"(?<=[.!?])\s+", text.strip())
+    chunks: list[str] = []
+    current = ""
+    for sentence in sentences:
+        while len(sentence) > size:  # a single very long "sentence"
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(sentence[:size])
+            sentence = sentence[size:]
+        if current and len(current) + 1 + len(sentence) > size:
+            chunks.append(current)
+            current = sentence
+        else:
+            current = f"{current} {sentence}".strip()
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+@app.post("/memory/upload")
+async def upload_memory(file: UploadFile = File(...)):
+    """
+    Extract text from an uploaded PDF or Word document, split it into chunks
+    and store each chunk as memory. Chunks that fail extraction are counted
+    and skipped so one bad chunk does not lose the whole document.
+    """
+    try:
+        document = await upload.process_uploaded_document(file)
+    except HTTPException as exc:
+        return JSONResponse(status_code=exc.status_code, content={"error": exc.detail})
+
+    chunks = _chunk_text(document.get("text", ""))
+    if not chunks:
+        return JSONResponse(status_code=422, content={"error": "No text could be extracted from the document."})
+
+    totals = {"nodes_stored": 0, "edges_stored": 0, "node_ids": []}
+    failed = 0
+    try:
+        for chunk in chunks:
+            try:
+                result = await run_in_threadpool(_ingest_text, chunk)
+            except ValueError:
+                failed += 1
+                continue
+            totals["nodes_stored"] += result["nodes_stored"]
+            totals["edges_stored"] += result["edges_stored"]
+            totals["node_ids"].extend(result["node_ids"])
+    except RuntimeError as exc:
+        return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"error": f"Unexpected error: {exc}"})
+
+    if failed == len(chunks):
+        return JSONResponse(status_code=422, content={"error": "Entity extraction failed for every chunk of the document."})
+
+    return {
+        "filename": document.get("filename", file.filename),
+        "chunks": len(chunks),
+        "chunks_failed": failed,
+        **totals,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +473,7 @@ def synthesize_memory(query: str = ""):
             "query": query,
             "insight": insight,
             "paths_used": len(paths),
+            "paths": paths,
         }
 
     except ValueError as exc:
@@ -403,3 +491,135 @@ def synthesize_memory(query: str = ""):
             status_code=500,
             content={"error": f"Unexpected error: {exc}"},
         )
+
+
+
+# ---------------------------------------------------------------------------
+# GET /graph  (whole graph for the UI, read-only)
+# ---------------------------------------------------------------------------
+
+
+def _public_node(node: dict) -> dict:
+    """Node fields the UI needs; embeddings are left out to keep responses small."""
+    return {
+        "id": node["id"],
+        "content": node.get("content"),
+        "entity_type": node.get("entity_type"),
+        "canonical_name": node.get("canonical_name"),
+        "aliases": memory._parse_aliases(node.get("aliases")),
+        "strength": node.get("strength", 1.0),
+        "access_count": node.get("access_count", 0),
+        "pending_review": bool(node.get("pending_review")),
+        "created_at": node.get("created_at"),
+    }
+
+
+@app.get("/graph")
+def get_graph():
+    """
+    Return every node and edge, with each edge's current decayed weight.
+    Unlike /memory/retrieve this has no side effects: nothing is strengthened.
+    """
+    try:
+        nodes = memory.get_all_nodes()
+        edges = memory.get_all_edges()
+        decayed = graph.apply_decay(edges, nodes) if edges else []
+    except RuntimeError as exc:
+        return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"error": f"Unexpected error: {exc}"})
+
+    return {
+        "nodes": [_public_node(n) for n in nodes],
+        "edges": [
+            {
+                "id": e["id"],
+                "from_id": e["from_id"],
+                "to_id": e["to_id"],
+                "relationship": e.get("relationship"),
+                "fact_text": e.get("fact_text"),
+                "weight": e.get("weight", 1.0),
+                "decayed_weight": e.get("decayed_weight", e.get("weight", 1.0)),
+                "created_at": e.get("created_at"),
+                "valid_at": e.get("valid_at"),
+                "invalid_at": e.get("invalid_at"),
+            }
+            for e in decayed
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Review queue  (entities flagged NEEDS_REVIEW by entity resolution)
+# ---------------------------------------------------------------------------
+
+
+def _review_candidates(node: dict) -> list[dict]:
+    """Most similar other nodes, by stored embedding, for a node under review."""
+    embedding = node.get("embedding")
+    if isinstance(embedding, str):
+        try:
+            embedding = json.loads(embedding)
+        except json.JSONDecodeError:
+            embedding = None
+    if not embedding:
+        return []
+    similar = memory.get_similar_candidates(embedding, threshold=0.5, k=5)
+    return [
+        {
+            "id": c["id"],
+            "content": c.get("content"),
+            "entity_type": c.get("entity_type"),
+            "similarity": round(float(c.get("_similarity", 0.0)), 3),
+        }
+        for c in similar
+        if c["id"] != node["id"]
+    ][:4]
+
+
+@app.get("/review")
+def list_review():
+    """List entities waiting for a human decision, each with its closest matches."""
+    try:
+        pending = memory.get_pending_review_nodes()
+        items = [
+            {
+                **_public_node(n),
+                "source_mention": n.get("source_mention"),
+                "reasoning": n.get("reasoning"),
+                "candidates": _review_candidates(n),
+            }
+            for n in pending
+        ]
+    except RuntimeError as exc:
+        return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"error": f"Unexpected error: {exc}"})
+    return {"items": items}
+
+
+@app.post("/review/{node_id}")
+def decide_review(node_id: str, decision: ReviewDecision):
+    """
+    Resolve a review item:
+    ``keep`` clears the flag, ``merge`` folds it into ``target_id``,
+    ``delete`` removes it and its edges.
+    """
+    try:
+        if memory.get_node(node_id) is None:
+            return JSONResponse(status_code=404, content={"error": f"Node '{node_id}' not found."})
+        if decision.action == "keep":
+            memory.clear_pending_review(node_id)
+        elif decision.action == "merge":
+            if not decision.target_id:
+                return JSONResponse(status_code=422, content={"error": "'target_id' is required to merge."})
+            memory.merge_nodes(node_id, decision.target_id)
+        else:
+            memory.delete_node(node_id)
+    except ValueError as exc:
+        return JSONResponse(status_code=422, content={"error": str(exc)})
+    except RuntimeError as exc:
+        return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"error": f"Unexpected error: {exc}"})
+    return {"status": "ok", "action": decision.action, "node_id": node_id}

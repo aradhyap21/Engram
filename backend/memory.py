@@ -59,8 +59,19 @@ def _is_network_error(exc: Exception) -> bool:
     )
 
 
+def _connect() -> sqlite3.Connection:
+    """
+    Open the local database. WAL mode lets readers and a writer work at the
+    same time, and the busy timeout makes concurrent writers wait instead of
+    failing with "database is locked" when the UI sends overlapping requests.
+    """
+    conn = sqlite3.connect(DB_FILE, timeout=15)
+    conn.execute("PRAGMA journal_mode=WAL")
+    return conn
+
+
 def _init_local_db() -> None:
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect()
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -105,7 +116,7 @@ def _init_local_db() -> None:
 
 def _local_upsert_node(content: str, entity_type: str) -> dict:
     _init_local_db()
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect()
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM nodes WHERE content = ?", (content,))
@@ -130,7 +141,7 @@ def _local_upsert_node(content: str, entity_type: str) -> dict:
 
 def _local_get_all_nodes() -> list[dict]:
     _init_local_db()
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect()
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM nodes")
@@ -144,7 +155,7 @@ def _local_update_node_strength(
     node_id: str, new_strength: float, new_access_count: int
 ) -> None:
     _init_local_db()
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect()
     cursor = conn.cursor()
     cursor.execute(
         "UPDATE nodes SET strength = ?, access_count = ? WHERE id = ?",
@@ -163,7 +174,7 @@ def _local_insert_edge(
             "Edges must connect two distinct nodes."
         )
     _init_local_db()
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect()
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     edge_id = str(uuid.uuid4())
@@ -181,7 +192,7 @@ def _local_insert_edge(
 
 def _local_get_all_edges() -> list[dict]:
     _init_local_db()
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect()
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM edges")
@@ -193,7 +204,7 @@ def _local_get_all_edges() -> list[dict]:
 
 def _local_get_active_edges(from_id: str, relationship: str) -> list[dict]:
     _init_local_db()
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect()
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM edges WHERE from_id = ? AND relationship = ? AND invalid_at IS NULL", (from_id, relationship))
@@ -205,7 +216,7 @@ def _local_get_active_edges(from_id: str, relationship: str) -> list[dict]:
 
 def _local_update_edge_weight(edge_id: str, new_weight: float) -> None:
     _init_local_db()
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect()
     cursor = conn.cursor()
     cursor.execute(
         "UPDATE edges SET weight = ? WHERE id = ?", (new_weight, edge_id)
@@ -216,7 +227,7 @@ def _local_update_edge_weight(edge_id: str, new_weight: float) -> None:
 
 def _local_update_edge_invalid_at(edge_id: str, invalid_at: str) -> None:
     _init_local_db()
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect()
     cursor = conn.cursor()
     cursor.execute("UPDATE edges SET invalid_at = ? WHERE id = ?", (invalid_at, edge_id))
     conn.commit()
@@ -225,7 +236,7 @@ def _local_update_edge_invalid_at(edge_id: str, invalid_at: str) -> None:
 
 def _local_update_edge_fact_text(edge_id: str, fact_text: str) -> None:
     _init_local_db()
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect()
     cursor = conn.cursor()
     cursor.execute("UPDATE edges SET fact_text = ? WHERE id = ?", (fact_text, edge_id))
     conn.commit()
@@ -492,7 +503,7 @@ def get_similar_candidates(mention_embedding: list[float], threshold: float = 0.
 
 def _local_update_node_aliases(node_id: str, new_aliases: list[str]) -> None:
     _init_local_db()
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect()
     cursor = conn.cursor()
     cursor.execute("SELECT aliases FROM nodes WHERE id = ?", (node_id,))
     row = cursor.fetchone()
@@ -530,7 +541,7 @@ def update_node_aliases(node_id: str, new_aliases: list[str]) -> None:
 
 def _local_insert_resolved_node(content: str, entity_type: str, kwargs: dict) -> dict:
     _init_local_db()
-    conn = sqlite3.connect(DB_FILE)
+    conn = _connect()
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     
@@ -591,3 +602,147 @@ def insert_resolved_node(content: str, entity_type: str, **kwargs) -> dict:
             return _local_insert_resolved_node(content, entity_type, kwargs)
         raise RuntimeError(f"Failed to insert resolved node '{content}': {exc}") from exc
 
+
+
+# ---------------------------------------------------------------------------
+# Review queue support (NEEDS_REVIEW entities)
+# ---------------------------------------------------------------------------
+
+
+def _parse_aliases(raw: object) -> list[str]:
+    """Return aliases as a list whether stored as JSONB (list) or TEXT (JSON string)."""
+    if isinstance(raw, list):
+        return [str(a) for a in raw]
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+            return [str(a) for a in parsed] if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            return []
+    return []
+
+
+def _local_get_pending_review_nodes() -> list[dict]:
+    _init_local_db()
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("SELECT * FROM nodes WHERE pending_review = 1").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_pending_review_nodes() -> list[dict]:
+    """Return every node flagged ``pending_review`` by entity resolution."""
+    try:
+        response = supabase.table("nodes").select("*").eq("pending_review", True).execute()
+    except Exception as exc:
+        if _is_network_error(exc):
+            return _local_get_pending_review_nodes()
+        raise RuntimeError(f"Failed to fetch nodes pending review: {exc}") from exc
+    return response.data or []
+
+
+def _local_get_node(node_id: str) -> dict | None:
+    _init_local_db()
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def get_node(node_id: str) -> dict | None:
+    """Return a single node by id, or ``None`` if it does not exist."""
+    try:
+        response = supabase.table("nodes").select("*").eq("id", node_id).execute()
+    except Exception as exc:
+        if _is_network_error(exc):
+            return _local_get_node(node_id)
+        raise RuntimeError(f"Failed to fetch node '{node_id}': {exc}") from exc
+    return response.data[0] if response.data else None
+
+
+def _local_clear_pending_review(node_id: str) -> None:
+    _init_local_db()
+    conn = _connect()
+    conn.execute("UPDATE nodes SET pending_review = 0 WHERE id = ?", (node_id,))
+    conn.commit()
+    conn.close()
+
+
+def clear_pending_review(node_id: str) -> None:
+    """Mark a node as reviewed (kept as a separate entity)."""
+    try:
+        supabase.table("nodes").update({"pending_review": False}).eq("id", node_id).execute()
+    except Exception as exc:
+        if _is_network_error(exc):
+            _local_clear_pending_review(node_id)
+            return
+        raise RuntimeError(f"Failed to clear review flag on node '{node_id}': {exc}") from exc
+
+
+def _local_delete_node(node_id: str) -> None:
+    _init_local_db()
+    conn = _connect()
+    conn.execute("DELETE FROM edges WHERE from_id = ? OR to_id = ?", (node_id, node_id))
+    conn.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
+    conn.commit()
+    conn.close()
+
+
+def delete_node(node_id: str) -> None:
+    """Delete a node and every edge that touches it."""
+    try:
+        supabase.table("edges").delete().eq("from_id", node_id).execute()
+        supabase.table("edges").delete().eq("to_id", node_id).execute()
+        supabase.table("nodes").delete().eq("id", node_id).execute()
+    except Exception as exc:
+        if _is_network_error(exc):
+            _local_delete_node(node_id)
+            return
+        raise RuntimeError(f"Failed to delete node '{node_id}': {exc}") from exc
+
+
+def _local_merge_nodes(source_id: str, target_id: str, aliases: list[str]) -> None:
+    _init_local_db()
+    conn = _connect()
+    # Edges that would become self-loops after re-pointing are dropped.
+    conn.execute(
+        "DELETE FROM edges WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)",
+        (source_id, target_id, target_id, source_id),
+    )
+    conn.execute("UPDATE edges SET from_id = ? WHERE from_id = ?", (target_id, source_id))
+    conn.execute("UPDATE edges SET to_id = ? WHERE to_id = ?", (target_id, source_id))
+    conn.execute("DELETE FROM nodes WHERE id = ?", (source_id,))
+    conn.commit()
+    conn.close()
+    _local_update_node_aliases(target_id, aliases)
+
+
+def merge_nodes(source_id: str, target_id: str) -> None:
+    """
+    Merge *source* into *target*: re-point the source's edges to the target,
+    record the source's name and aliases as aliases of the target, then
+    delete the source node. Edges between the two nodes are dropped.
+    """
+    if source_id == target_id:
+        raise ValueError("Cannot merge a node into itself.")
+    source = get_node(source_id)
+    if source is None:
+        raise ValueError(f"Node '{source_id}' does not exist.")
+    if get_node(target_id) is None:
+        raise ValueError(f"Node '{target_id}' does not exist.")
+
+    aliases = [source["content"], *_parse_aliases(source.get("aliases"))]
+    try:
+        for a, b in ((source_id, target_id), (target_id, source_id)):
+            supabase.table("edges").delete().eq("from_id", a).eq("to_id", b).execute()
+        supabase.table("edges").update({"from_id": target_id}).eq("from_id", source_id).execute()
+        supabase.table("edges").update({"to_id": target_id}).eq("to_id", source_id).execute()
+        supabase.table("nodes").delete().eq("id", source_id).execute()
+    except Exception as exc:
+        if _is_network_error(exc):
+            _local_merge_nodes(source_id, target_id, aliases)
+            return
+        raise RuntimeError(f"Failed to merge node '{source_id}' into '{target_id}': {exc}") from exc
+    update_node_aliases(target_id, aliases)
