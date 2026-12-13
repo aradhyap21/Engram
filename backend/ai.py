@@ -43,10 +43,14 @@ Return JSON only, with no explanation or markdown, in exactly this shape:
 
 Rules:
 - "type" of an entity is one of: person, organization, place, event, concept, technology, product, work, other.
+  Cities, countries, regions and addresses are always "place"; companies and institutions are "organization".
 - Use each entity's full, most specific name, written the same way everywhere it appears.
 - Every "from" and "to" must be the name of an entity in "entities".
 - Relationship "type" is a short snake_case verb phrase in the present tense for facts that are
   true now (lives_in, works_at, causes, invented) and past tense for facts that ended (lived_in, worked_at).
+  A move, new job or other change is true now unless the text says it ended or was replaced:
+  "moved to Seattle in March 2024" is lives_in with valid_at "2024-03", not lived_in.
+  A job title or role is its own relationship: "works as a data engineer" is job_title to "data engineer".
 - "valid_at" is when the relationship became true, as YYYY, YYYY-MM or YYYY-MM-DD, only if the text
   says so; otherwise null. Dates are never entities.
 
