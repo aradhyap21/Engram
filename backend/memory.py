@@ -1,246 +1,53 @@
 """
-Engram — Supabase data layer.
+Engram — data layer.
 
-All CRUD interactions with the nodes and edges tables via the
-supabase-py client. No raw SQL strings or other DB drivers are used.
+Every read and write of the nodes and edges tables. SQL goes through
+``backend.db``: PostgreSQL when ``DATABASE_URL`` is set, otherwise a local
+SQLite file. Multi-step changes (deleting or merging a node) run in one
+transaction, so a failure leaves nothing half done.
+
+Failures are raised as ``RuntimeError`` (``db.DatabaseError``), which the API
+maps to 503; invalid input is ``ValueError`` (422).
 """
 
-import os
-import sqlite3
-import uuid
+from __future__ import annotations
+
 import json
 import math
+import os
+import uuid
 from datetime import datetime, timezone
-from dotenv import load_dotenv
-from supabase import create_client, Client
 
-# ---------------------------------------------------------------------------
-# Client initialisation
-# ---------------------------------------------------------------------------
+from dotenv import load_dotenv
+
+from . import db
 
 load_dotenv()
 
-_SUPABASE_URL: str | None = os.getenv("SUPABASE_URL")
-_SUPABASE_KEY: str | None = os.getenv("SUPABASE_KEY")
-
-if not _SUPABASE_URL:
+if not db.database_url() and os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_KEY"):
+    # Engram used to reach Supabase through its REST API with SUPABASE_URL and
+    # SUPABASE_KEY. Without DATABASE_URL it would now quietly use an empty
+    # local SQLite file, so refuse to start instead.
     raise RuntimeError(
-        "SUPABASE_URL is not set. "
-        "Add it to your .env file or set it as an environment variable."
-    )
-if not _SUPABASE_KEY:
-    raise RuntimeError(
-        "SUPABASE_KEY is not set. "
-        "Add it to your .env file or set it as an environment variable."
-    )
-
-supabase: Client = create_client(_SUPABASE_URL, _SUPABASE_KEY)
-
-# ---------------------------------------------------------------------------
-# SQLite Local Fallback
-# ---------------------------------------------------------------------------
-
-DB_FILE = os.path.abspath(os.path.join(os.path.dirname(__file__), "memorymesh.db"))
-
-
-def _is_network_error(exc: Exception) -> bool:
-    err_str = str(exc).lower()
-    return any(
-        kw in err_str
-        for kw in [
-            "getaddrinfo failed",
-            "connecterror",
-            "name resolution",
-            "failed to resolve",
-            "max retries exceeded",
-            "connection refused",
-            "connection error",
-        ]
+        "SUPABASE_URL is set but DATABASE_URL is not. Engram now connects to "
+        "Postgres directly: set DATABASE_URL to your Supabase connection string "
+        "(Project Settings -> Database -> Connection string). To use the local "
+        "SQLite database instead, remove SUPABASE_URL and SUPABASE_KEY."
     )
 
 
-def _connect() -> sqlite3.Connection:
-    """
-    Open the local database. WAL mode lets readers and a writer work at the
-    same time, and the busy timeout makes concurrent writers wait instead of
-    failing with "database is locked" when the UI sends overlapping requests.
-    """
-    conn = sqlite3.connect(DB_FILE, timeout=15)
-    conn.execute("PRAGMA journal_mode=WAL")
-    return conn
+def _new_id() -> str:
+    return str(uuid.uuid4())
 
 
-def _init_local_db() -> None:
-    conn = _connect()
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-    CREATE TABLE IF NOT EXISTS nodes (
-        id TEXT PRIMARY KEY,
-        content TEXT NOT NULL UNIQUE,
-        entity_type TEXT,
-        canonical_name TEXT,
-        aliases TEXT DEFAULT '[]',
-        embedding TEXT,
-        pending_review INTEGER DEFAULT 0,
-        source_mention TEXT,
-        model_used TEXT,
-        decided_at TEXT,
-        reasoning TEXT,
-        strength REAL DEFAULT 1.0,
-        access_count INTEGER DEFAULT 0,
-        created_at TEXT
-    );
-    """
-    )
-    cursor.execute(
-        """
-    CREATE TABLE IF NOT EXISTS edges (
-        id TEXT PRIMARY KEY,
-        from_id TEXT,
-        to_id TEXT,
-        relationship TEXT,
-        fact_text TEXT,
-        valid_at TEXT,
-        invalid_at TEXT,
-        weight REAL DEFAULT 1.0,
-        created_at TEXT,
-        FOREIGN KEY(from_id) REFERENCES nodes(id),
-        FOREIGN KEY(to_id) REFERENCES nodes(id)
-    );
-    """
-    )
-    conn.commit()
-    conn.close()
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
-def _local_upsert_node(content: str, entity_type: str) -> dict:
-    _init_local_db()
-    conn = _connect()
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM nodes WHERE content = ?", (content,))
-    row = cursor.fetchone()
-    if row:
-        res = dict(row)
-        conn.close()
-        return res
-
-    node_id = str(uuid.uuid4())
-    now_iso = datetime.now(timezone.utc).isoformat()
-    cursor.execute(
-        "INSERT INTO nodes (id, content, entity_type, strength, access_count, created_at, aliases) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (node_id, content, entity_type, 1.0, 0, now_iso, "[]"),
-    )
-    conn.commit()
-    cursor.execute("SELECT * FROM nodes WHERE id = ?", (node_id,))
-    res = dict(cursor.fetchone())
-    conn.close()
-    return res
-
-
-def _local_get_all_nodes() -> list[dict]:
-    _init_local_db()
-    conn = _connect()
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM nodes")
-    rows = cursor.fetchall()
-    res = [dict(r) for r in rows]
-    conn.close()
-    return res
-
-
-def _local_update_node_strength(
-    node_id: str, new_strength: float, new_access_count: int
-) -> None:
-    _init_local_db()
-    conn = _connect()
-    cursor = conn.cursor()
-    cursor.execute(
-        "UPDATE nodes SET strength = ?, access_count = ? WHERE id = ?",
-        (new_strength, new_access_count, node_id),
-    )
-    conn.commit()
-    conn.close()
-
-
-def _local_insert_edge(
-    from_id: str, to_id: str, relationship: str, weight: float = 1.0, fact_text: str | None = None, valid_at: str | None = None, invalid_at: str | None = None
-) -> dict:
-    if from_id == to_id:
-        raise ValueError(
-            f"Self-loop detected: from_id and to_id are both '{from_id}'. "
-            "Edges must connect two distinct nodes."
-        )
-    _init_local_db()
-    conn = _connect()
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    edge_id = str(uuid.uuid4())
-    now_iso = datetime.now(timezone.utc).isoformat()
-    cursor.execute(
-        "INSERT INTO edges (id, from_id, to_id, relationship, weight, created_at, fact_text, valid_at, invalid_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (edge_id, from_id, to_id, relationship, weight, now_iso, fact_text, valid_at, invalid_at),
-    )
-    conn.commit()
-    cursor.execute("SELECT * FROM edges WHERE id = ?", (edge_id,))
-    res = dict(cursor.fetchone())
-    conn.close()
-    return res
-
-
-def _local_get_all_edges() -> list[dict]:
-    _init_local_db()
-    conn = _connect()
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM edges")
-    rows = cursor.fetchall()
-    res = [dict(r) for r in rows]
-    conn.close()
-    return res
-
-
-def _local_get_active_edges(from_id: str, relationship: str) -> list[dict]:
-    _init_local_db()
-    conn = _connect()
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM edges WHERE from_id = ? AND relationship = ? AND invalid_at IS NULL", (from_id, relationship))
-    rows = cursor.fetchall()
-    res = [dict(r) for r in rows]
-    conn.close()
-    return res
-
-
-def _local_update_edge_weight(edge_id: str, new_weight: float) -> None:
-    _init_local_db()
-    conn = _connect()
-    cursor = conn.cursor()
-    cursor.execute(
-        "UPDATE edges SET weight = ? WHERE id = ?", (new_weight, edge_id)
-    )
-    conn.commit()
-    conn.close()
-
-
-def _local_update_edge_invalid_at(edge_id: str, invalid_at: str) -> None:
-    _init_local_db()
-    conn = _connect()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE edges SET invalid_at = ? WHERE id = ?", (invalid_at, edge_id))
-    conn.commit()
-    conn.close()
-
-
-def _local_update_edge_fact_text(edge_id: str, fact_text: str) -> None:
-    _init_local_db()
-    conn = _connect()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE edges SET fact_text = ? WHERE id = ?", (fact_text, edge_id))
-    conn.commit()
-    conn.close()
+def _first(rows: list[dict], what: str) -> dict:
+    if not rows:
+        raise db.DatabaseError(f"{what} returned no data.")
+    return rows[0]
 
 
 # ---------------------------------------------------------------------------
@@ -249,86 +56,99 @@ def _local_update_edge_fact_text(edge_id: str, fact_text: str) -> None:
 
 
 def upsert_node(content: str, entity_type: str) -> dict:
-    """
-    Insert or return an existing node identified by *content*.
-    """
-    try:
-        response = (
-            supabase.table("nodes")
-            .select("*")
-            .eq("content", content)
-            .execute()
+    """Return the node named *content*, inserting it if it does not exist."""
+    with db.transaction() as tx:
+        existing = tx.one("SELECT * FROM nodes WHERE content = ? LIMIT 1", (content,))
+        if existing:
+            return existing
+        return _first(
+            tx.query(
+                "INSERT INTO nodes (id, content, entity_type, strength, access_count, aliases, created_at) "
+                "VALUES (?, ?, ?, 1.0, 0, ?, ?) RETURNING *",
+                (_new_id(), content, entity_type, db.json_param([]), _now()),
+            ),
+            f"Insert of node '{content}'",
         )
-    except Exception as exc:
-        if _is_network_error(exc):
-            return _local_upsert_node(content, entity_type)
-        raise RuntimeError(
-            f"Failed to query nodes for content '{content}': {exc}"
-        ) from exc
-
-    if response.data:
-        return response.data[0]
-
-    try:
-        insert_response = (
-            supabase.table("nodes")
-            .insert(
-                {
-                    "content": content,
-                    "entity_type": entity_type,
-                    "strength": 1.0,
-                    "access_count": 0,
-                    "aliases": [],
-                }
-            )
-            .execute()
-        )
-    except Exception as exc:
-        if _is_network_error(exc):
-            return _local_upsert_node(content, entity_type)
-        raise RuntimeError(
-            f"Failed to insert node with content '{content}': {exc}"
-        ) from exc
-
-    if not insert_response.data:
-        raise RuntimeError(
-            f"Insert of node with content '{content}' returned no data."
-        )
-
-    return insert_response.data[0]
 
 
 def get_all_nodes() -> list[dict]:
+    """Return every node."""
+    with db.transaction() as tx:
+        return tx.query("SELECT * FROM nodes")
+
+
+def get_node(node_id: str) -> dict | None:
+    """Return a single node by id, or ``None`` if it does not exist."""
+    if not _is_uuid(node_id):
+        return None
+    with db.transaction() as tx:
+        return tx.one("SELECT * FROM nodes WHERE id = ?", (node_id,))
+
+
+def update_node_strength(node_id: str, new_strength: float, new_access_count: int) -> None:
+    """Persist updated strength and access_count for a node after retrieval."""
+    with db.transaction() as tx:
+        tx.execute(
+            "UPDATE nodes SET strength = ?, access_count = ? WHERE id = ?",
+            (new_strength, new_access_count, node_id),
+        )
+
+
+def insert_resolved_node(content: str, entity_type: str, **kwargs) -> dict:
     """
-    Return every row from the nodes table.
+    Insert a new node with entity-resolution fields. *kwargs* may include
+    embedding, canonical_name, aliases, pending_review, source_mention,
+    model_used, decided_at and reasoning.
+
+    If a node with this exact name already exists where names are unique
+    (the SQLite schema), that node is returned instead of failing ingestion.
     """
     try:
-        response = supabase.table("nodes").select("*").execute()
-    except Exception as exc:
-        if _is_network_error(exc):
-            return _local_get_all_nodes()
-        raise RuntimeError(f"Failed to fetch all nodes: {exc}") from exc
+        with db.transaction() as tx:
+            return _first(
+                tx.query(
+                    "INSERT INTO nodes (id, content, entity_type, canonical_name, aliases, embedding, "
+                    "pending_review, source_mention, model_used, decided_at, reasoning, "
+                    "strength, access_count, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, 0, ?) RETURNING *",
+                    (
+                        _new_id(), content, entity_type,
+                        kwargs.get("canonical_name"),
+                        db.json_param(kwargs.get("aliases") or []),
+                        db.json_param(kwargs.get("embedding") or None),
+                        bool(kwargs.get("pending_review", False)),
+                        kwargs.get("source_mention"),
+                        kwargs.get("model_used"),
+                        kwargs.get("decided_at"),
+                        kwargs.get("reasoning"),
+                        _now(),
+                    ),
+                ),
+                f"Insert of node '{content}'",
+            )
+    except db.IntegrityError:
+        with db.transaction() as tx:
+            existing = tx.one("SELECT * FROM nodes WHERE content = ? LIMIT 1", (content,))
+        if existing is None:
+            raise
+        return existing
 
-    return response.data or []
+
+def _merge_aliases(tx: db.Tx, node_id: str, new_aliases: list[str]) -> None:
+    row = tx.one("SELECT aliases FROM nodes WHERE id = ?", (node_id,))
+    if row is None:
+        return
+    current = _parse_aliases(row.get("aliases"))
+    combined = list(dict.fromkeys([*current, *(str(a) for a in new_aliases)]))
+    tx.execute("UPDATE nodes SET aliases = ? WHERE id = ?", (db.json_param(combined), node_id))
 
 
-def update_node_strength(
-    node_id: str, new_strength: float, new_access_count: int
-) -> None:
-    """
-    Persist updated strength and access_count for a node after retrieval.
-    """
-    try:
-        supabase.table("nodes").update(
-            {"strength": new_strength, "access_count": new_access_count}
-        ).eq("id", node_id).execute()
-    except Exception as exc:
-        if _is_network_error(exc):
-            _local_update_node_strength(node_id, new_strength, new_access_count)
-            return
-        raise RuntimeError(
-            f"Failed to update strength for node '{node_id}': {exc}"
-        ) from exc
+def update_node_aliases(node_id: str, new_aliases: list[str]) -> None:
+    """Add *new_aliases* to a node's aliases (duplicates are dropped)."""
+    if not _is_uuid(node_id):
+        return
+    with db.transaction() as tx:
+        _merge_aliases(tx, node_id, new_aliases)
 
 
 # ---------------------------------------------------------------------------
@@ -337,129 +157,66 @@ def update_node_strength(
 
 
 def insert_edge(
-    from_id: str, to_id: str, relationship: str, weight: float = 1.0, fact_text: str | None = None, valid_at: str | None = None, invalid_at: str | None = None
+    from_id: str,
+    to_id: str,
+    relationship: str,
+    weight: float = 1.0,
+    fact_text: str | None = None,
+    valid_at: str | None = None,
+    invalid_at: str | None = None,
 ) -> dict:
-    """
-    Insert a directed edge between two node UUIDs.
-    """
+    """Insert a directed edge between two node ids."""
     if from_id == to_id:
         raise ValueError(
             f"Self-loop detected: from_id and to_id are both '{from_id}'. "
             "Edges must connect two distinct nodes."
         )
-
-    try:
-        response = (
-            supabase.table("edges")
-            .insert(
-                {
-                    "from_id": from_id,
-                    "to_id": to_id,
-                    "relationship": relationship,
-                    "weight": weight,
-                    "fact_text": fact_text,
-                    "valid_at": valid_at,
-                    "invalid_at": invalid_at,
-                }
-            )
-            .execute()
+    with db.transaction() as tx:
+        return _first(
+            tx.query(
+                "INSERT INTO edges (id, from_id, to_id, relationship, weight, fact_text, valid_at, "
+                "invalid_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+                (_new_id(), from_id, to_id, relationship, weight, fact_text, valid_at, invalid_at, _now()),
+            ),
+            f"Insert of edge from '{from_id}' to '{to_id}'",
         )
-    except Exception as exc:
-        if _is_network_error(exc):
-            return _local_insert_edge(from_id, to_id, relationship, weight, fact_text, valid_at, invalid_at)
-        raise RuntimeError(
-            f"Failed to insert edge from '{from_id}' to '{to_id}': {exc}"
-        ) from exc
-
-    if not response.data:
-        raise RuntimeError(
-            f"Insert of edge from '{from_id}' to '{to_id}' returned no data."
-        )
-
-    return response.data[0]
 
 
 def get_all_edges() -> list[dict]:
-    """
-    Return every row from the edges table.
-    """
-    try:
-        response = supabase.table("edges").select("*").execute()
-    except Exception as exc:
-        if _is_network_error(exc):
-            return _local_get_all_edges()
-        raise RuntimeError(f"Failed to fetch all edges: {exc}") from exc
-
-    return response.data or []
+    """Return every edge."""
+    with db.transaction() as tx:
+        return tx.query("SELECT * FROM edges")
 
 
 def get_active_edges(from_id: str, relationship: str) -> list[dict]:
-    """
-    Return edges matching from_id and relationship where invalid_at IS NULL.
-    """
-    try:
-        response = (
-            supabase.table("edges")
-            .select("*")
-            .eq("from_id", from_id)
-            .eq("relationship", relationship)
-            .is_("invalid_at", "null")
-            .execute()
+    """Edges from *from_id* with *relationship* that have not been invalidated."""
+    with db.transaction() as tx:
+        return tx.query(
+            "SELECT * FROM edges WHERE from_id = ? AND relationship = ? AND invalid_at IS NULL",
+            (from_id, relationship),
         )
-    except Exception as exc:
-        if _is_network_error(exc):
-            return _local_get_active_edges(from_id, relationship)
-        raise RuntimeError(f"Failed to fetch active edges: {exc}") from exc
-
-    return response.data or []
 
 
 def update_edge_weight(edge_id: str, new_weight: float) -> None:
-    """
-    Persist a decayed edge weight back to Supabase.
-    """
-    try:
-        supabase.table("edges").update({"weight": new_weight}).eq(
-            "id", edge_id
-        ).execute()
-    except Exception as exc:
-        if _is_network_error(exc):
-            _local_update_edge_weight(edge_id, new_weight)
-            return
-        raise RuntimeError(
-            f"Failed to update weight for edge '{edge_id}': {exc}"
-        ) from exc
+    with db.transaction() as tx:
+        tx.execute("UPDATE edges SET weight = ? WHERE id = ?", (new_weight, edge_id))
 
 
 def update_edge_invalid_at(edge_id: str, invalid_at: str) -> None:
-    """
-    Set invalid_at on an edge to mark it as contradicted/expired.
-    """
-    try:
-        supabase.table("edges").update({"invalid_at": invalid_at}).eq("id", edge_id).execute()
-    except Exception as exc:
-        if _is_network_error(exc):
-            _local_update_edge_invalid_at(edge_id, invalid_at)
-            return
-        raise RuntimeError(f"Failed to update invalid_at for edge '{edge_id}': {exc}") from exc
+    """Mark an edge as contradicted / expired."""
+    with db.transaction() as tx:
+        tx.execute("UPDATE edges SET invalid_at = ? WHERE id = ?", (invalid_at, edge_id))
 
 
 def update_edge_fact_text(edge_id: str, fact_text: str) -> None:
-    """
-    Update the fact_text of an existing edge.
-    """
-    try:
-        supabase.table("edges").update({"fact_text": fact_text}).eq("id", edge_id).execute()
-    except Exception as exc:
-        if _is_network_error(exc):
-            _local_update_edge_fact_text(edge_id, fact_text)
-            return
-        raise RuntimeError(f"Failed to update fact_text for edge '{edge_id}': {exc}") from exc
+    with db.transaction() as tx:
+        tx.execute("UPDATE edges SET fact_text = ? WHERE id = ?", (fact_text, edge_id))
 
 
 # ---------------------------------------------------------------------------
-# Entity Resolution Support
+# Entity resolution support
 # ---------------------------------------------------------------------------
+
 
 def _cosine_similarity(vec1: list[float], vec2: list[float]) -> float:
     dot_product = sum(a * b for a, b in zip(vec1, vec2))
@@ -469,158 +226,36 @@ def _cosine_similarity(vec1: list[float], vec2: list[float]) -> float:
         return 0.0
     return dot_product / (norm_a * norm_b)
 
-def get_similar_candidates(mention_embedding: list[float], threshold: float = 0.75, k: int = 5) -> list[dict]:
-    """
-    Fetch all nodes and compute cosine similarity against mention_embedding.
-    Returns the top k candidates that exceed the threshold.
-    """
-    nodes = get_all_nodes()
+
+def get_similar_candidates(
+    mention_embedding: list[float], threshold: float = 0.75, k: int = 5
+) -> list[dict]:
+    """The *k* nodes most similar to *mention_embedding* above *threshold*."""
     candidates = []
-    
-    for node in nodes:
-        emb_str = node.get("embedding")
-        if not emb_str:
-            continue
-            
-        if isinstance(emb_str, str):
+    for node in get_all_nodes():
+        emb = node.get("embedding")
+        if isinstance(emb, str):
             try:
-                emb = json.loads(emb_str)
+                emb = json.loads(emb)
             except (json.JSONDecodeError, TypeError):
                 continue
-        else:
-            emb = emb_str
-            
         if not isinstance(emb, list) or len(emb) != len(mention_embedding):
             continue
-            
         sim = _cosine_similarity(mention_embedding, emb)
         if sim >= threshold:
             node["_similarity"] = sim
             candidates.append(node)
-            
     candidates.sort(key=lambda x: x["_similarity"], reverse=True)
     return candidates[:k]
 
-def _local_update_node_aliases(node_id: str, new_aliases: list[str]) -> None:
-    _init_local_db()
-    conn = _connect()
-    cursor = conn.cursor()
-    cursor.execute("SELECT aliases FROM nodes WHERE id = ?", (node_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        return
-        
-    current_aliases = []
-    if row[0]:
-        try:
-            current_aliases = json.loads(row[0])
-        except (json.JSONDecodeError, TypeError):
-            pass
-            
-    # merge and deduplicate
-    combined = list(set(current_aliases + new_aliases))
-    cursor.execute("UPDATE nodes SET aliases = ? WHERE id = ?", (json.dumps(combined), node_id))
-    conn.commit()
-    conn.close()
-
-def update_node_aliases(node_id: str, new_aliases: list[str]) -> None:
-    try:
-        response = supabase.table("nodes").select("aliases").eq("id", node_id).execute()
-        if not response.data:
-            return
-            
-        current_aliases = response.data[0].get("aliases") or []
-        combined = list(set(current_aliases + new_aliases))
-        supabase.table("nodes").update({"aliases": combined}).eq("id", node_id).execute()
-    except Exception as exc:
-        if _is_network_error(exc):
-            _local_update_node_aliases(node_id, new_aliases)
-            return
-        raise RuntimeError(f"Failed to update aliases for node '{node_id}': {exc}") from exc
-
-def _local_insert_resolved_node(content: str, entity_type: str, kwargs: dict) -> dict:
-    _init_local_db()
-    conn = _connect()
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    
-    node_id = str(uuid.uuid4())
-    now_iso = datetime.now(timezone.utc).isoformat()
-    
-    aliases = json.dumps(kwargs.get("aliases", []))
-    embedding = json.dumps(kwargs.get("embedding", [])) if kwargs.get("embedding") else None
-    
-    try:
-        cursor.execute(
-            '''INSERT INTO nodes (
-                id, content, entity_type, canonical_name, aliases, embedding, 
-                pending_review, source_mention, model_used, decided_at, reasoning,
-                strength, access_count, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-            (
-                node_id, content, entity_type, 
-                kwargs.get("canonical_name"), aliases, embedding,
-                1 if kwargs.get("pending_review") else 0,
-                kwargs.get("source_mention"), kwargs.get("model_used"), kwargs.get("decided_at"),
-                kwargs.get("reasoning"),
-                1.0, 0, now_iso
-            )
-        )
-    except sqlite3.IntegrityError:
-        # A node with this exact name already exists (content is UNIQUE
-        # locally): return it rather than failing the whole ingestion.
-        cursor.execute("SELECT * FROM nodes WHERE content = ?", (content,))
-        existing = cursor.fetchone()
-        conn.close()
-        if existing is None:
-            raise
-        return dict(existing)
-    conn.commit()
-    cursor.execute("SELECT * FROM nodes WHERE id = ?", (node_id,))
-    res = dict(cursor.fetchone())
-    conn.close()
-    return res
-
-def insert_resolved_node(content: str, entity_type: str, **kwargs) -> dict:
-    """
-    Insert a new node with full resolution fields.
-    kwargs can include: embedding, canonical_name, aliases, pending_review, source_mention, model_used, decided_at, reasoning.
-    """
-    try:
-        # For Supabase, pass lists/dicts directly for JSONB
-        insert_data = {
-            "content": content,
-            "entity_type": entity_type,
-            "strength": 1.0,
-            "access_count": 0,
-            "canonical_name": kwargs.get("canonical_name"),
-            "aliases": kwargs.get("aliases", []),
-            "embedding": kwargs.get("embedding"),
-            "pending_review": kwargs.get("pending_review", False),
-            "source_mention": kwargs.get("source_mention"),
-            "model_used": kwargs.get("model_used"),
-            "decided_at": kwargs.get("decided_at"),
-            "reasoning": kwargs.get("reasoning"),
-        }
-        response = supabase.table("nodes").insert(insert_data).execute()
-        if not response.data:
-            raise RuntimeError("Insert returned no data.")
-        return response.data[0]
-    except Exception as exc:
-        if _is_network_error(exc):
-            return _local_insert_resolved_node(content, entity_type, kwargs)
-        raise RuntimeError(f"Failed to insert resolved node '{content}': {exc}") from exc
-
-
 
 # ---------------------------------------------------------------------------
-# Review queue support (NEEDS_REVIEW entities)
+# Review queue (NEEDS_REVIEW entities)
 # ---------------------------------------------------------------------------
 
 
 def _parse_aliases(raw: object) -> list[str]:
-    """Return aliases as a list whether stored as JSONB (list) or TEXT (JSON string)."""
+    """Return aliases as a list whether given as a list or a JSON string."""
     if isinstance(raw, list):
         return [str(a) for a in raw]
     if isinstance(raw, str) and raw:
@@ -632,127 +267,57 @@ def _parse_aliases(raw: object) -> list[str]:
     return []
 
 
-def _local_get_pending_review_nodes() -> list[dict]:
-    _init_local_db()
-    conn = _connect()
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute("SELECT * FROM nodes WHERE pending_review = 1").fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+def _is_uuid(value: str) -> bool:
+    """Node ids are UUIDs; anything else cannot exist (and would fail on Postgres)."""
+    try:
+        uuid.UUID(str(value))
+    except ValueError:
+        return False
+    return True
 
 
 def get_pending_review_nodes() -> list[dict]:
-    """Return every node flagged ``pending_review`` by entity resolution."""
-    try:
-        response = supabase.table("nodes").select("*").eq("pending_review", True).execute()
-    except Exception as exc:
-        if _is_network_error(exc):
-            return _local_get_pending_review_nodes()
-        raise RuntimeError(f"Failed to fetch nodes pending review: {exc}") from exc
-    return response.data or []
-
-
-def _local_get_node(node_id: str) -> dict | None:
-    _init_local_db()
-    conn = _connect()
-    conn.row_factory = sqlite3.Row
-    row = conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
-    conn.close()
-    return dict(row) if row else None
-
-
-def get_node(node_id: str) -> dict | None:
-    """Return a single node by id, or ``None`` if it does not exist."""
-    try:
-        response = supabase.table("nodes").select("*").eq("id", node_id).execute()
-    except Exception as exc:
-        if _is_network_error(exc):
-            return _local_get_node(node_id)
-        raise RuntimeError(f"Failed to fetch node '{node_id}': {exc}") from exc
-    return response.data[0] if response.data else None
-
-
-def _local_clear_pending_review(node_id: str) -> None:
-    _init_local_db()
-    conn = _connect()
-    conn.execute("UPDATE nodes SET pending_review = 0 WHERE id = ?", (node_id,))
-    conn.commit()
-    conn.close()
+    """Every node flagged ``pending_review`` by entity resolution."""
+    with db.transaction() as tx:
+        return tx.query("SELECT * FROM nodes WHERE pending_review = ?", (True,))
 
 
 def clear_pending_review(node_id: str) -> None:
     """Mark a node as reviewed (kept as a separate entity)."""
-    try:
-        supabase.table("nodes").update({"pending_review": False}).eq("id", node_id).execute()
-    except Exception as exc:
-        if _is_network_error(exc):
-            _local_clear_pending_review(node_id)
-            return
-        raise RuntimeError(f"Failed to clear review flag on node '{node_id}': {exc}") from exc
-
-
-def _local_delete_node(node_id: str) -> None:
-    _init_local_db()
-    conn = _connect()
-    conn.execute("DELETE FROM edges WHERE from_id = ? OR to_id = ?", (node_id, node_id))
-    conn.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
-    conn.commit()
-    conn.close()
+    with db.transaction() as tx:
+        tx.execute("UPDATE nodes SET pending_review = ? WHERE id = ?", (False, node_id))
 
 
 def delete_node(node_id: str) -> None:
-    """Delete a node and every edge that touches it."""
-    try:
-        supabase.table("edges").delete().eq("from_id", node_id).execute()
-        supabase.table("edges").delete().eq("to_id", node_id).execute()
-        supabase.table("nodes").delete().eq("id", node_id).execute()
-    except Exception as exc:
-        if _is_network_error(exc):
-            _local_delete_node(node_id)
-            return
-        raise RuntimeError(f"Failed to delete node '{node_id}': {exc}") from exc
-
-
-def _local_merge_nodes(source_id: str, target_id: str, aliases: list[str]) -> None:
-    _init_local_db()
-    conn = _connect()
-    # Edges that would become self-loops after re-pointing are dropped.
-    conn.execute(
-        "DELETE FROM edges WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)",
-        (source_id, target_id, target_id, source_id),
-    )
-    conn.execute("UPDATE edges SET from_id = ? WHERE from_id = ?", (target_id, source_id))
-    conn.execute("UPDATE edges SET to_id = ? WHERE to_id = ?", (target_id, source_id))
-    conn.execute("DELETE FROM nodes WHERE id = ?", (source_id,))
-    conn.commit()
-    conn.close()
-    _local_update_node_aliases(target_id, aliases)
+    """Delete a node and every edge that touches it, in one transaction."""
+    with db.transaction() as tx:
+        tx.execute("DELETE FROM edges WHERE from_id = ? OR to_id = ?", (node_id, node_id))
+        tx.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
 
 
 def merge_nodes(source_id: str, target_id: str) -> None:
     """
-    Merge *source* into *target*: re-point the source's edges to the target,
-    record the source's name and aliases as aliases of the target, then
-    delete the source node. Edges between the two nodes are dropped.
+    Merge *source* into *target* in one transaction: re-point the source's
+    edges to the target, record the source's name and aliases as aliases of
+    the target, then delete the source. Edges between the two are dropped.
     """
     if source_id == target_id:
         raise ValueError("Cannot merge a node into itself.")
-    source = get_node(source_id)
-    if source is None:
+    if not _is_uuid(source_id):
         raise ValueError(f"Node '{source_id}' does not exist.")
-    if get_node(target_id) is None:
+    if not _is_uuid(target_id):
         raise ValueError(f"Node '{target_id}' does not exist.")
-
-    aliases = [source["content"], *_parse_aliases(source.get("aliases"))]
-    try:
-        for a, b in ((source_id, target_id), (target_id, source_id)):
-            supabase.table("edges").delete().eq("from_id", a).eq("to_id", b).execute()
-        supabase.table("edges").update({"from_id": target_id}).eq("from_id", source_id).execute()
-        supabase.table("edges").update({"to_id": target_id}).eq("to_id", source_id).execute()
-        supabase.table("nodes").delete().eq("id", source_id).execute()
-    except Exception as exc:
-        if _is_network_error(exc):
-            _local_merge_nodes(source_id, target_id, aliases)
-            return
-        raise RuntimeError(f"Failed to merge node '{source_id}' into '{target_id}': {exc}") from exc
-    update_node_aliases(target_id, aliases)
+    with db.transaction() as tx:
+        source = tx.one("SELECT * FROM nodes WHERE id = ?", (source_id,))
+        if source is None:
+            raise ValueError(f"Node '{source_id}' does not exist.")
+        if tx.one("SELECT id FROM nodes WHERE id = ?", (target_id,)) is None:
+            raise ValueError(f"Node '{target_id}' does not exist.")
+        tx.execute(
+            "DELETE FROM edges WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)",
+            (source_id, target_id, target_id, source_id),
+        )
+        tx.execute("UPDATE edges SET from_id = ? WHERE from_id = ?", (target_id, source_id))
+        tx.execute("UPDATE edges SET to_id = ? WHERE to_id = ?", (target_id, source_id))
+        tx.execute("DELETE FROM nodes WHERE id = ?", (source_id,))
+        _merge_aliases(tx, target_id, [source["content"], *_parse_aliases(source.get("aliases"))])

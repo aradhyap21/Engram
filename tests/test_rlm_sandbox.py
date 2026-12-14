@@ -11,8 +11,6 @@ import sys
 
 import pytest
 
-os.environ.setdefault("SUPABASE_URL", "http://test.supabase.co")
-os.environ.setdefault("SUPABASE_KEY", "test-key")
 os.environ.setdefault("NVIDIA_API_KEY", "test-nvidia-key")
 
 from backend.rlm.engine import (  # noqa: E402
@@ -37,10 +35,11 @@ def run(code: str, seconds: float = 20) -> str:
 
 def test_escape_finds_no_secrets(monkeypatch):
     monkeypatch.setenv("ENGRAM_TEST_SECRET", "do-not-leak")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:secret@db.invalid/engram")
     out = run(ESCAPE + "print(sorted(o['environ']))")
     assert "ENGRAM_TEST_SECRET" not in out
     assert "NVIDIA_API_KEY" not in out
-    assert "SUPABASE_KEY" not in out
+    assert "DATABASE_URL" not in out
     assert "PATH" in out
 
 

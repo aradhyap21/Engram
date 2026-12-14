@@ -1,12 +1,9 @@
--- MemoryMesh Database Schema
--- Run this in your Supabase SQL editor
-
--- Enable UUID extension
-create extension if not exists "uuid-ossp";
+-- Engram database schema (PostgreSQL 13+)
+-- Run this once in the Supabase SQL editor, or with psql, on a new database.
 
 -- Nodes table
 create table public.nodes (
-    id uuid default uuid_generate_v4() primary key,
+    id uuid default gen_random_uuid() primary key,
     content text not null,
     entity_type text,
     canonical_name text,
@@ -24,7 +21,7 @@ create table public.nodes (
 
 -- Edges table
 create table public.edges (
-    id uuid default uuid_generate_v4() primary key,
+    id uuid default gen_random_uuid() primary key,
     from_id uuid references public.nodes(id),
     to_id uuid references public.nodes(id),
     relationship text,

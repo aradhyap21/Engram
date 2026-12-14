@@ -1,267 +1,255 @@
 """
-Unit tests for memorymesh/memory.py
+backend/memory.py against real databases.
 
-Tests cover:
-  - upsert_node
-  - insert_edge
-  - get_all_nodes
-  - get_all_edges
-  - update_node_strength
-  - update_edge_weight
+Every test runs on SQLite (a temporary file). When ENGRAM_TEST_DATABASE_URL
+points at an empty, disposable PostgreSQL database, every test runs there as
+well, after backend/schema.sql has been applied; CI does this. The tables in
+that database are dropped and recreated for each test.
+
+    ENGRAM_TEST_DATABASE_URL=postgresql://postgres@localhost:5432/engram_test pytest
 """
 
-import sys
-from unittest.mock import MagicMock, patch
+import os
+import threading
+from pathlib import Path
 
 import pytest
 
-# ---------------------------------------------------------------------------
-# Clean up any mock that test_graph.py may have left in sys.modules.
-# We need the REAL memory module so we can patch its supabase attribute.
-# ---------------------------------------------------------------------------
-_mock_supabase_client = MagicMock()
+from backend import db
+from backend import memory
 
-# If test_graph.py injected a mock into sys.modules["memory"], remove it
-# and reimport the real module.
-if "backend.memory" in sys.modules:
-    _existing = sys.modules["backend.memory"]
-    # If it looks like a mock (no __file__), delete it
-    if not hasattr(_existing, "__file__") or _existing.__file__ is None:
-        del sys.modules["backend.memory"]
-
-# Do the same for supabase — test_graph might have put a mock there too
-if "supabase" in sys.modules:
-    _existing = sys.modules["supabase"]
-    if not hasattr(_existing, "__file__") or _existing.__file__ is None:
-        del sys.modules["supabase"]
-
-# Now import the real memory module. We monkey-patch os.environ and
-# supabase.create_client so that the module-level init doesn't fail.
-with patch.dict(
-    "os.environ", {"SUPABASE_URL": "http://test.supabase.co", "SUPABASE_KEY": "test-key"}
-):
-    import supabase as _supabase  # ensure it's loaded
-
-    with patch.object(_supabase, "create_client", return_value=_mock_supabase_client):
-        import backend.memory as memory  # noqa: E402
-
-# ---------------------------------------------------------------------------
-# upsert_node tests
-# ---------------------------------------------------------------------------
+SCHEMA = Path(__file__).resolve().parents[1] / "backend" / "schema.sql"
+PG_URL = os.getenv("ENGRAM_TEST_DATABASE_URL", "")
 
 
-class TestUpsertNode:
-    """Tests for upsert_node function."""
+@pytest.fixture(params=["sqlite", "postgres"])
+def m(request, tmp_path, monkeypatch):
+    """The memory module, connected to a fresh database of each kind."""
+    if request.param == "sqlite":
+        monkeypatch.setenv("DATABASE_URL", "")
+        monkeypatch.setenv("ENGRAM_SQLITE_PATH", str(tmp_path / "engram.db"))
+        db.reset_sqlite_cache()
+        yield memory
+        return
 
-    def test_inserts_new_node_when_not_exists(self):
-        """New node is inserted when content doesn't exist."""
-        mock_table = MagicMock()
-        mock_table.select.return_value.eq.return_value.execute.return_value.data = []
-        mock_table.insert.return_value.execute.return_value.data = [
-            {"id": "new-uuid", "content": "Einstein"}
-        ]
-        _mock_supabase_client.table.return_value = mock_table
+    if not PG_URL:
+        pytest.skip("set ENGRAM_TEST_DATABASE_URL to run against PostgreSQL")
+    import psycopg
 
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            result = memory.upsert_node("Einstein", "person")
-            assert "id" in result
-            assert result["content"] == "Einstein"
+    with psycopg.connect(PG_URL, autocommit=True) as conn:
+        conn.execute("DROP TABLE IF EXISTS public.edges, public.nodes CASCADE")
+        conn.execute(SCHEMA.read_text())
+    db.close_pool()
+    monkeypatch.setenv("DATABASE_URL", PG_URL)
+    yield memory
+    db.close_pool()
 
-    def test_returns_existing_node_when_content_exists(self):
-        """Existing node is returned without creating duplicate."""
-        existing_node = {"id": "existing-uuid", "content": "Einstein", "strength": 1.0}
-        mock_table = MagicMock()
-        mock_table.select.return_value.eq.return_value.execute.return_value.data = [
-            existing_node
-        ]
-        _mock_supabase_client.table.return_value = mock_table
 
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            result = memory.upsert_node("Einstein", "person")
-            assert result == existing_node
-
-    def test_raises_on_insert_failure(self):
-        """Raises RuntimeError when Supabase insert fails."""
-        mock_table = MagicMock()
-        mock_table.select.return_value.eq.return_value.execute.return_value.data = []
-        mock_table.insert.return_value.execute.side_effect = Exception("DB error")
-        _mock_supabase_client.table.return_value = mock_table
-
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            with pytest.raises(RuntimeError, match="Failed to insert"):
-                memory.upsert_node("Test", "entity")
+def _node(m, content, pending=False):
+    return m.insert_resolved_node(
+        content, "entity", aliases=[f"{content}-alias"], pending_review=pending, embedding=[1.0, 0.0]
+    )
 
 
 # ---------------------------------------------------------------------------
-# insert_edge tests
+# Nodes
 # ---------------------------------------------------------------------------
 
 
-class TestInsertEdge:
-    """Tests for insert_edge function."""
-
-    def test_inserts_edge_successfully(self):
-        """Edge is inserted with correct data."""
-        mock_table = MagicMock()
-        mock_table.insert.return_value.execute.return_value.data = [
-            {"id": "edge-uuid", "from_id": "a", "to_id": "b", "relationship": "causes"}
-        ]
-        _mock_supabase_client.table.return_value = mock_table
-
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            result = memory.insert_edge("a", "b", "causes", 1.0)
-            assert result is not None
-
-    def test_raises_on_self_loop(self):
-        """Self-loop (from_id == to_id) raises ValueError."""
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            with pytest.raises(ValueError, match="Self-loop"):
-                memory.insert_edge("same-id", "same-id", "relates")
-
-    def test_raises_on_insert_failure(self):
-        """Raises RuntimeError when Supabase insert fails."""
-        mock_table = MagicMock()
-        mock_table.insert.return_value.execute.side_effect = Exception("DB error")
-        _mock_supabase_client.table.return_value = mock_table
-
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            with pytest.raises(RuntimeError, match="Failed to insert edge"):
-                memory.insert_edge("a", "b", "relates")
+def test_upsert_inserts_then_returns_existing(m):
+    first = m.upsert_node("Einstein", "person")
+    again = m.upsert_node("Einstein", "concept")
+    assert again["id"] == first["id"]
+    assert first["content"] == "Einstein" and first["entity_type"] == "person"
+    assert first["strength"] == 1.0 and first["access_count"] == 0
+    assert first["aliases"] == []
+    assert isinstance(first["id"], str) and isinstance(first["created_at"], str)
+    assert len(m.get_all_nodes()) == 1
 
 
-# ---------------------------------------------------------------------------
-# get_all_nodes tests
-# ---------------------------------------------------------------------------
+def test_insert_resolved_node_round_trips_fields(m):
+    node = m.insert_resolved_node(
+        "James Watt", "person", canonical_name="James Watt", aliases=["Watt"], embedding=[0.1, 0.2],
+        pending_review=True, source_mention="ctx", model_used="model", reasoning="because",
+        decided_at="2026-01-01T00:00:00+00:00",
+    )
+    stored = m.get_node(node["id"])
+    assert stored["aliases"] == ["Watt"]
+    assert stored["embedding"] == [0.1, 0.2]
+    assert stored["pending_review"] is True
+    assert (stored["canonical_name"], stored["reasoning"], stored["model_used"]) == ("James Watt", "because", "model")
+    assert stored["decided_at"].startswith("2026-01-01")
 
 
-class TestGetAllNodes:
-    """Tests for get_all_nodes function."""
+def test_get_node_missing_or_malformed_id_is_none(m):
+    assert m.get_node("00000000-0000-0000-0000-000000000000") is None
+    assert m.get_node("not-a-uuid") is None
 
-    def test_returns_all_nodes(self):
-        """Returns list of all nodes."""
-        mock_nodes = [{"id": "1", "content": "A"}, {"id": "2", "content": "B"}]
-        mock_table = MagicMock()
-        mock_table.select.return_value.execute.return_value.data = mock_nodes
-        _mock_supabase_client.table.return_value = mock_table
 
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            result = memory.get_all_nodes()
-            assert len(result) == 2
+def test_update_node_strength(m):
+    node = m.upsert_node("A", "concept")
+    m.update_node_strength(node["id"], 1.5, 3)
+    stored = m.get_node(node["id"])
+    assert (stored["strength"], stored["access_count"]) == (1.5, 3)
 
-    def test_returns_empty_list_on_no_nodes(self):
-        """Returns empty list when table is empty."""
-        mock_table = MagicMock()
-        mock_table.select.return_value.execute.return_value.data = []
-        _mock_supabase_client.table.return_value = mock_table
 
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            result = memory.get_all_nodes()
-            assert result == []
+def test_update_node_aliases_deduplicates(m):
+    node = _node(m, "A")
+    m.update_node_aliases(node["id"], ["B", "A-alias", "B"])
+    assert m.get_node(node["id"])["aliases"] == ["A-alias", "B"]
 
-    def test_raises_on_failure(self):
-        """Raises RuntimeError on database error."""
-        mock_table = MagicMock()
-        mock_table.select.return_value.execute.side_effect = Exception("DB error")
-        _mock_supabase_client.table.return_value = mock_table
 
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            with pytest.raises(RuntimeError, match="Failed to fetch"):
-                memory.get_all_nodes()
+def test_similar_candidates_ranked_and_thresholded(m):
+    near = m.insert_resolved_node("near", "concept", embedding=[1.0, 0.0])
+    m.insert_resolved_node("far", "concept", embedding=[0.0, 1.0])
+    m.insert_resolved_node("wrong size", "concept", embedding=[1.0, 0.0, 0.0])
+    m.upsert_node("no embedding", "concept")
+    found = m.get_similar_candidates([0.9, 0.1], threshold=0.75)
+    assert [c["id"] for c in found] == [near["id"]]
+    assert found[0]["_similarity"] > 0.9
 
 
 # ---------------------------------------------------------------------------
-# get_all_edges tests
+# Edges
 # ---------------------------------------------------------------------------
 
 
-class TestGetAllEdges:
-    """Tests for get_all_edges function."""
-
-    def test_returns_all_edges(self):
-        """Returns list of all edges."""
-        mock_edges = [{"id": "1", "from_id": "a", "to_id": "b"}]
-        mock_table = MagicMock()
-        mock_table.select.return_value.execute.return_value.data = mock_edges
-        _mock_supabase_client.table.return_value = mock_table
-
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            result = memory.get_all_edges()
-            assert len(result) == 1
-
-    def test_raises_on_failure(self):
-        """Raises RuntimeError on database error."""
-        mock_table = MagicMock()
-        mock_table.select.return_value.execute.side_effect = Exception("DB error")
-        _mock_supabase_client.table.return_value = mock_table
-
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            with pytest.raises(RuntimeError, match="Failed to fetch"):
-                memory.get_all_edges()
+def test_insert_and_list_edges(m):
+    a, b = _node(m, "A"), _node(m, "B")
+    edge = m.insert_edge(a["id"], b["id"], "causes", fact_text="A causes B", valid_at="2024-01-01T00:00:00+00:00")
+    assert (edge["from_id"], edge["to_id"], edge["relationship"]) == (a["id"], b["id"], "causes")
+    assert edge["weight"] == 1.0 and edge["invalid_at"] is None
+    assert edge["valid_at"].startswith("2024-01-01")
+    assert [e["id"] for e in m.get_all_edges()] == [edge["id"]]
 
 
-# ---------------------------------------------------------------------------
-# update_node_strength tests
-# ---------------------------------------------------------------------------
+def test_self_loop_rejected(m):
+    a = _node(m, "A")
+    with pytest.raises(ValueError, match="Self-loop"):
+        m.insert_edge(a["id"], a["id"], "causes")
 
 
-class TestUpdateNodeStrength:
-    """Tests for update_node_strength function."""
+def test_active_edges_and_invalidation(m):
+    a, b, c = _node(m, "A"), _node(m, "B"), _node(m, "C")
+    old = m.insert_edge(a["id"], b["id"], "lives_in")
+    new = m.insert_edge(a["id"], c["id"], "lives_in")
+    m.update_edge_invalid_at(old["id"], "2025-01-01T00:00:00+00:00")
+    assert [e["id"] for e in m.get_active_edges(a["id"], "lives_in")] == [new["id"]]
 
-    def test_updates_strength_and_access_count(self):
-        """Updates both strength and access_count for a node."""
-        mock_table = MagicMock()
-        _mock_supabase_client.table.return_value = mock_table
 
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            memory.update_node_strength("node-uuid", 1.5, 3)
-
-            # Verify update was called with correct data
-            mock_table.update.assert_called_once()
-            call_args = mock_table.update.call_args
-            assert call_args[0][0]["strength"] == 1.5
-            assert call_args[0][0]["access_count"] == 3
-
-    def test_raises_on_failure(self):
-        """Raises RuntimeError on database error."""
-        mock_table = MagicMock()
-        mock_table.update.return_value.eq.return_value.execute.side_effect = Exception(
-            "DB error"
-        )
-        _mock_supabase_client.table.return_value = mock_table
-
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            with pytest.raises(RuntimeError, match="Failed to update strength"):
-                memory.update_node_strength("node-uuid", 1.0, 1)
+def test_update_edge_weight_and_fact_text(m):
+    a, b = _node(m, "A"), _node(m, "B")
+    edge = m.insert_edge(a["id"], b["id"], "causes")
+    m.update_edge_weight(edge["id"], 0.5)
+    m.update_edge_fact_text(edge["id"], "new text")
+    stored = m.get_all_edges()[0]
+    assert (stored["weight"], stored["fact_text"]) == (0.5, "new text")
 
 
 # ---------------------------------------------------------------------------
-# update_edge_weight tests
+# Review queue
 # ---------------------------------------------------------------------------
 
 
-class TestUpdateEdgeWeight:
-    """Tests for update_edge_weight function."""
+def test_pending_review_listing_and_keep(m):
+    a = _node(m, "J. Watt", pending=True)
+    _node(m, "James Watt")
+    assert [n["id"] for n in m.get_pending_review_nodes()] == [a["id"]]
+    m.clear_pending_review(a["id"])
+    assert m.get_pending_review_nodes() == []
 
-    def test_updates_weight(self):
-        """Updates weight for an edge."""
-        mock_table = MagicMock()
-        _mock_supabase_client.table.return_value = mock_table
 
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            memory.update_edge_weight("edge-uuid", 0.75)
+def test_delete_node_removes_its_edges(m):
+    a, b, c = _node(m, "A"), _node(m, "B"), _node(m, "C")
+    m.insert_edge(a["id"], b["id"], "causes")
+    m.insert_edge(b["id"], c["id"], "causes")
+    m.delete_node(b["id"])
+    assert m.get_node(b["id"]) is None
+    assert m.get_all_edges() == []
 
-            mock_table.update.assert_called_once()
-            call_args = mock_table.update.call_args
-            assert call_args[0][0]["weight"] == 0.75
 
-    def test_raises_on_failure(self):
-        """Raises RuntimeError on database error."""
-        mock_table = MagicMock()
-        mock_table.update.return_value.eq.return_value.execute.side_effect = Exception(
-            "DB error"
-        )
-        _mock_supabase_client.table.return_value = mock_table
+def test_merge_repoints_edges_and_records_aliases(m):
+    dup, target, other = _node(m, "J. Watt", pending=True), _node(m, "James Watt"), _node(m, "Steam engine")
+    m.insert_edge(other["id"], dup["id"], "invented_by")
+    m.insert_edge(dup["id"], target["id"], "same_as")  # would become a self-loop: dropped
 
-        with patch.object(memory, "supabase", _mock_supabase_client):
-            with pytest.raises(RuntimeError, match="Failed to update weight"):
-                memory.update_edge_weight("edge-uuid", 0.5)
+    m.merge_nodes(dup["id"], target["id"])
+
+    assert m.get_node(dup["id"]) is None
+    edges = m.get_all_edges()
+    assert len(edges) == 1
+    assert (edges[0]["from_id"], edges[0]["to_id"]) == (other["id"], target["id"])
+    assert {"J. Watt", "J. Watt-alias", "James Watt-alias"} <= set(m.get_node(target["id"])["aliases"])
+
+
+def test_merge_rejects_self_and_missing(m):
+    a = _node(m, "A")
+    with pytest.raises(ValueError):
+        m.merge_nodes(a["id"], a["id"])
+    with pytest.raises(ValueError):
+        m.merge_nodes(a["id"], "missing")
+    with pytest.raises(ValueError):
+        m.merge_nodes(a["id"], "00000000-0000-0000-0000-000000000000")
+    assert m.get_node(a["id"]) is not None
+
+
+def test_failed_merge_changes_nothing(m, monkeypatch):
+    """The merge is one transaction: an error half-way leaves both nodes and their edges."""
+    dup, target, other = _node(m, "dup"), _node(m, "target"), _node(m, "other")
+    m.insert_edge(other["id"], dup["id"], "knows")
+
+    def boom(*_args, **_kwargs):
+        raise db.DatabaseError("simulated failure")
+
+    monkeypatch.setattr(memory, "_merge_aliases", boom)
+    with pytest.raises(RuntimeError):
+        m.merge_nodes(dup["id"], target["id"])
+    assert m.get_node(dup["id"]) is not None
+    assert m.get_all_edges()[0]["to_id"] == dup["id"]
+
+
+# ---------------------------------------------------------------------------
+# Errors and concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_database_errors_are_runtime_errors(m, monkeypatch):
+    """Unreachable databases raise RuntimeError, which the API maps to 503."""
+    if db.dialect() == "sqlite":
+        monkeypatch.setenv("ENGRAM_SQLITE_PATH", "/nonexistent-dir/engram.db")
+    else:
+        db.close_pool()
+        monkeypatch.setenv("DATABASE_URL", "postgresql://nobody@127.0.0.1:1/none?connect_timeout=1")
+        monkeypatch.setattr(db, "_get_pool", lambda: (_ for _ in ()).throw(db.DatabaseError("down")))
+    with pytest.raises(RuntimeError):
+        m.get_all_nodes()
+
+
+def test_parallel_inserts_all_land(m):
+    errors = []
+
+    def work(i):
+        try:
+            m.upsert_node(f"node-{i}", "concept")
+        except Exception as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert len(m.get_all_nodes()) == 20
+
+
+def test_supabase_settings_without_database_url_refuse_to_start(monkeypatch):
+    import importlib
+
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("SUPABASE_URL", "https://x.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "key")
+    with pytest.raises(RuntimeError, match="DATABASE_URL"):
+        importlib.reload(memory)
+    monkeypatch.setenv("SUPABASE_URL", "")
+    importlib.reload(memory)

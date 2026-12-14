@@ -179,12 +179,15 @@ def test_relationship_whose_ends_resolve_to_one_node_is_counted_as_skipped(env):
 
 
 # ---------------------------------------------------------------------------
-# SQLite fallback: duplicate names return the existing node
+# SQLite: duplicate names return the existing node
 # ---------------------------------------------------------------------------
 
 
 def test_local_insert_of_existing_name_returns_existing_node(tmp_path, monkeypatch):
-    monkeypatch.setattr(real_memory, "DB_FILE", str(tmp_path / "t.db"))
-    first = real_memory._local_insert_resolved_node("London", "place", {})
-    again = real_memory._local_insert_resolved_node("London", "place", {})
+    from backend import db
+
+    monkeypatch.setenv("ENGRAM_SQLITE_PATH", str(tmp_path / "t.db"))
+    db.reset_sqlite_cache()
+    first = real_memory.insert_resolved_node("London", "place")
+    again = real_memory.insert_resolved_node("London", "place")
     assert again["id"] == first["id"]

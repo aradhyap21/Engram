@@ -1,8 +1,8 @@
 # Engram Architecture
 
 Engram is an AI-powered memory engine. Plain text is turned into a knowledge
-graph by an LLM (NVIDIA NIM, `nvidia/nemotron-3.5-lightning-30b-a3b` by default, see `backend/models.py`), stored in Supabase
-(PostgreSQL) with a local SQLite fallback, and retrieved with a pure-Python
+graph by an LLM (NVIDIA NIM, `nvidia/nemotron-3.5-lightning-30b-a3b` by default, see `backend/models.py`), stored in PostgreSQL
+(for example Supabase) or a local SQLite file, and retrieved with a pure-Python
 Dijkstra traversal over edges weakened by Ebbinghaus forgetting-curve decay.
 
 ```
@@ -14,7 +14,8 @@ backend/main.py ── FastAPI routes, CORS, error mapping
    ├── entity_resolution_v2.py  multi-candidate entity resolution
    ├── conflict_detection.py    temporal conflict detection for exclusive relations
    ├── graph.py                 Ebbinghaus decay + multi-source Dijkstra
-   ├── memory.py                Supabase CRUD with SQLite fallback
+   ├── memory.py                nodes / edges / review queries
+   ├── db.py                    PostgreSQL (DATABASE_URL) or SQLite connection, transactions
    ├── upload.py                PDF / Word text extraction (/memory/upload)
    └── rlm/                     Recursive Language Model engine (/rlm/query)
 ```
@@ -22,7 +23,7 @@ backend/main.py ── FastAPI routes, CORS, error mapping
 ## Modules
 
 ### `main.py` — FastAPI application
-- Loads `.env` and requires `SUPABASE_URL`, `SUPABASE_KEY`, `NVIDIA_API_KEY`.
+- Loads `.env` and requires `NVIDIA_API_KEY`; the database is chosen by `DATABASE_URL` (see `db.py`).
 - Checks access on every request (`access_control` middleware):
   - **Origins**: a request with an `Origin` header is refused with 403 unless the
     origin is localhost / 127.0.0.1 / `[::1]` (any port), the API's own address
@@ -126,8 +127,20 @@ name and aliases to the target's aliases and deletes it (edges between the two a
 dropped); `delete` removes the node and its edges.
 
 ### `memory.py` — data layer
-- supabase-py client for all reads and writes.
-- On network errors it falls back to a local SQLite file (`backend/memorymesh.db`, gitignored), opened in WAL mode so the UI's overlapping requests don't fail with "database is locked".
+- Plain SQL through `db.py`, written once with `?` placeholders for both databases.
+- `db.transaction()` is one unit of work: committed on success, rolled back on
+  any error. Deleting and merging a node each run in one transaction, so a
+  failure leaves nothing half done. Driver errors become `db.DatabaseError`
+  (a `RuntimeError`, so the API answers 503).
+- **PostgreSQL** when `DATABASE_URL` is set: a `psycopg` connection pool
+  (`ENGRAM_DB_POOL_SIZE`, default 10) with server-side prepared statements off,
+  so the Supabase transaction pooler works. Run `schema.sql` once first.
+- **SQLite** otherwise: `ENGRAM_SQLITE_PATH` (default `backend/memorymesh.db`,
+  gitignored), tables created on first use, WAL mode and a busy timeout so the
+  UI's overlapping requests don't fail with "database is locked". There is no
+  automatic switch between the two: if Postgres is down, requests fail with 503.
+- Rows come back as dicts with ids and timestamps as strings, `aliases` and
+  `embedding` as lists and `pending_review` as a bool, whichever database is used.
 - Embeddings are stored as JSON; similarity search runs in Python.
 
 ### `rlm/` — Recursive Language Model engine
@@ -150,6 +163,6 @@ See [`backend/schema.sql`](../backend/schema.sql).
 
 ## Testing
 
-- `tests/` — unit tests with mocked Supabase and OpenAI clients (pytest + hypothesis).
+- `tests/` — unit tests with a mocked OpenAI client (pytest + hypothesis). `test_memory.py` runs the data layer on SQLite and, when `ENGRAM_TEST_DATABASE_URL` is set, on PostgreSQL.
 - `tests/integration/` — manual end-to-end scripts that call the real NVIDIA API
-  and use the SQLite fallback. They are not collected by pytest.
+  and use a fresh SQLite file. They are not collected by pytest.
