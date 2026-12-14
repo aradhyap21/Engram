@@ -55,9 +55,20 @@ def _first(rows: list[dict], what: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _lock_name(tx: db.Tx, content: str) -> None:
+    """
+    Serialise writers of the same node name until the transaction ends, so two
+    requests storing "Sarah" at once can't both find nothing and insert twice.
+    (SQLite already serialises every write transaction.)
+    """
+    if db.dialect() == "postgres":
+        tx.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (content,))
+
+
 def upsert_node(content: str, entity_type: str) -> dict:
     """Return the node named *content*, inserting it if it does not exist."""
     with db.transaction() as tx:
+        _lock_name(tx, content)
         existing = tx.one("SELECT * FROM nodes WHERE content = ? LIMIT 1", (content,))
         if existing:
             return existing
@@ -85,12 +96,17 @@ def get_node(node_id: str) -> dict | None:
         return tx.one("SELECT * FROM nodes WHERE id = ?", (node_id,))
 
 
-def update_node_strength(node_id: str, new_strength: float, new_access_count: int) -> None:
-    """Persist updated strength and access_count for a node after retrieval."""
+def reinforce_node(node_id: str, amount: float = 0.1) -> None:
+    """
+    Recall strengthens memory: add *amount* to the node's strength and 1 to
+    its access_count. One UPDATE computes both from the stored values, so
+    parallel retrievals of the same node all count.
+    """
     with db.transaction() as tx:
         tx.execute(
-            "UPDATE nodes SET strength = ?, access_count = ? WHERE id = ?",
-            (new_strength, new_access_count, node_id),
+            "UPDATE nodes SET strength = COALESCE(strength, 1.0) + ?, "
+            "access_count = COALESCE(access_count, 0) + 1 WHERE id = ?",
+            (amount, node_id),
         )
 
 
@@ -135,7 +151,10 @@ def insert_resolved_node(content: str, entity_type: str, **kwargs) -> dict:
 
 
 def _merge_aliases(tx: db.Tx, node_id: str, new_aliases: list[str]) -> None:
-    row = tx.one("SELECT aliases FROM nodes WHERE id = ?", (node_id,))
+    # FOR UPDATE holds the row until commit, so concurrent alias updates queue
+    # instead of overwriting each other (SQLite serialises write transactions).
+    lock = " FOR UPDATE" if db.dialect() == "postgres" else ""
+    row = tx.one("SELECT aliases FROM nodes WHERE id = ?" + lock, (node_id,))
     if row is None:
         return
     current = _parse_aliases(row.get("aliases"))

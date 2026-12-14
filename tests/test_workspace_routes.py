@@ -55,7 +55,7 @@ class TestGraph:
         assert body["nodes"][0]["pending_review"] is False
         assert body["edges"][0]["decayed_weight"] == 0.5
         # Read-only: no strength or weight updates.
-        mem.update_node_strength.assert_not_called()
+        mem.reinforce_node.assert_not_called()
         mem.update_edge_weight.assert_not_called()
 
     def test_empty_graph(self, mem):
