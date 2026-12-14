@@ -26,7 +26,9 @@ services:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: postgresql://engram:${POSTGRES_PASSWORD:?}@db:5432/engram
+      # The password comes from PGPASSWORD, which the Postgres driver reads.
+      DATABASE_URL: postgresql://engram@db:5432/engram
+      PGPASSWORD: ${POSTGRES_PASSWORD:?}
       ENGRAM_LOG_FORMAT: json
     ports:
       - "${ENGRAM_PORT:-8000}:8000"
