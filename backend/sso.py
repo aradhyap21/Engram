@@ -42,7 +42,7 @@ from urllib.parse import urlencode
 import httpx
 import jwt
 
-from . import access, db, memory
+from . import access, collections_, db, memory
 
 SESSION_COOKIE = "engram_session"
 STATE_COOKIE = "engram_oidc"
@@ -348,7 +348,9 @@ def principal_for(token: str | None) -> access.Principal | None:
     if role is None:
         # Signed in, but not (or no longer) a member here: may only see who they are.
         return access.Principal(actor, session["workspace_id"] or db.DEFAULT_WORKSPACE_ID, frozenset(), None)
-    return access.Principal(actor, session["workspace_id"], access.ROLE_SCOPES[role], role)
+    with db.use_workspace(session["workspace_id"]):
+        readable = collections_.readable_for(session["user_id"], role)
+    return access.Principal(actor, session["workspace_id"], access.ROLE_SCOPES[role], role, readable)
 
 
 def switch_workspace(token: str, workspace_id: str) -> bool:
