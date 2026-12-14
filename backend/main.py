@@ -8,14 +8,13 @@ Run from the repository root:
     uvicorn backend.main:app --reload
 """
 
-import hmac
 from contextlib import asynccontextmanager
 import os
 import re
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -29,6 +28,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from . import access
 from . import ai
 from . import db
 from . import memory
@@ -90,8 +90,13 @@ app = FastAPI(title="Engram", version="1.0.0", lifespan=lifespan)
 # ---------------------------------------------------------------------------
 # Access control
 #
-#   ENGRAM_API_KEY       If set, every API route except /health requires the
-#                        header "X-API-Key: <key>" (or "Authorization: Bearer").
+#   API keys             Every data route needs a key in "X-API-Key: <key>" (or
+#                        "Authorization: Bearer <key>"): a workspace key
+#                        (backend/access.py) scopes the request to its
+#                        workspace and scopes (read / write / admin).
+#   ENGRAM_API_KEY       A single key for the default workspace with every
+#                        scope. While it is unset, requests without a key are
+#                        allowed (local use) and act in the default workspace.
 #   ENGRAM_CORS_ORIGINS  Comma-separated extra origins allowed to call the API
 #                        from a browser. localhost / 127.0.0.1 on any port are
 #                        always allowed; add "null" to allow file:// pages.
@@ -102,7 +107,7 @@ app = FastAPI(title="Engram", version="1.0.0", lifespan=lifespan)
 # ---------------------------------------------------------------------------
 
 _LOCAL_ORIGIN = re.compile(r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$")
-_PROTECTED_PREFIXES = ("/memory", "/graph", "/review", "/rlm", "/audit")
+_PROTECTED_PREFIXES = ("/memory", "/graph", "/review", "/rlm", "/audit", "/workspace")
 
 
 def _extra_origins() -> list[str]:
@@ -116,15 +121,19 @@ def _origin_allowed(origin: str, request) -> bool:
     return origin == f"{request.url.scheme}://{request.headers.get('host', '')}"
 
 
-def _api_key_ok(request) -> bool:
-    expected = os.getenv("ENGRAM_API_KEY", "")
-    if not expected:
-        return True
+def _sent_key(request) -> str:
     provided = request.headers.get("x-api-key", "")
     auth = request.headers.get("authorization", "")
     if not provided and auth.lower().startswith("bearer "):
         provided = auth[7:]
-    return hmac.compare_digest(provided.encode(), expected.encode())
+    return provided.strip()
+
+
+def _required_scope(method: str, path: str) -> str:
+    """read for looking, write for changing memory, admin for managing the workspace."""
+    if path.startswith("/workspace/"):
+        return "admin"
+    return "read" if method in ("GET", "HEAD") else "write"
 
 
 @app.middleware("http")
@@ -134,14 +143,24 @@ async def access_control(request, call_next):
     origin = request.headers.get("origin")
     if origin and not _origin_allowed(origin, request):
         return JSONResponse(status_code=403, content={"error": f"Origin '{origin}' is not allowed."})
-    if request.url.path.startswith(_PROTECTED_PREFIXES) and not _api_key_ok(request):
+    if not request.url.path.startswith(_PROTECTED_PREFIXES):
+        return await call_next(request)
+    try:
+        principal = await run_in_threadpool(access.authenticate, _sent_key(request))
+    except RuntimeError as exc:
+        return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
+    if principal is None:
         return JSONResponse(
             status_code=401,
             content={"error": "Missing or invalid API key. Send it in the X-API-Key header."},
         )
-    # Changes made by this request are recorded in the audit log as "api"
-    # until sign-in and per-workspace API keys identify who made them.
-    with db.use_actor("api"):
+    scope = _required_scope(request.method, request.url.path)
+    if not principal.can(scope):
+        return JSONResponse(status_code=403, content={"error": f"This key lacks the '{scope}' scope."})
+    request.state.principal = principal
+    # Everything this request reads or changes is in the principal's
+    # workspace, and the audit log records the principal as the actor.
+    with db.use_workspace(principal.workspace_id), db.use_actor(principal.actor):
         return await call_next(request)
 
 
@@ -150,7 +169,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_extra_origins(),
     allow_origin_regex=_LOCAL_ORIGIN.pattern,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Content-Type", "X-API-Key", "Authorization"],
 )
 
@@ -777,6 +796,83 @@ def list_audit(entity_id: str | None = None, limit: int = 100, before: str | Non
     except Exception as exc:
         return JSONResponse(status_code=500, content={"error": f"Unexpected error: {exc}"})
     return {"entries": entries}
+
+
+# ---------------------------------------------------------------------------
+# Workspace: who am I, API keys, members
+# ---------------------------------------------------------------------------
+
+
+class NewApiKey(BaseModel):
+    name: str
+    scopes: list[str] = ["read"]
+
+
+class MemberChange(BaseModel):
+    email: str
+    role: Literal["viewer", "editor", "admin", "owner"]
+
+
+def _db_call(fn, *args, **kwargs):
+    """Run a workspace-management call and map its errors to HTTP answers."""
+    try:
+        return fn(*args, **kwargs)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=f"Database error: {exc}") from exc
+
+
+@app.get("/workspace")
+def whoami(request: Request):
+    """The workspace this key works in and what it may do."""
+    p = request.state.principal
+    return {"workspace_id": p.workspace_id, "actor": p.actor, "scopes": sorted(p.scopes), "role": p.role}
+
+
+@app.get("/workspace/keys")
+def list_keys():
+    """The workspace's API keys (never their secrets)."""
+    return {"keys": _db_call(access.list_api_keys)}
+
+
+@app.post("/workspace/keys", status_code=201)
+def create_key(body: NewApiKey, request: Request):
+    """
+    Create an API key for this workspace. The response holds the key itself,
+    once; store it then. A key cannot get scopes its creator lacks.
+    """
+    missing = set(body.scopes) - request.state.principal.scopes
+    if missing:
+        raise HTTPException(status_code=403, detail=f"You cannot grant scopes you lack: {', '.join(sorted(missing))}")
+    return _db_call(access.create_api_key, body.name, body.scopes)
+
+
+@app.delete("/workspace/keys/{key_id}")
+def revoke_key(key_id: str):
+    if not _db_call(access.revoke_api_key, key_id):
+        raise HTTPException(status_code=404, detail=f"No active key '{key_id}' in this workspace.")
+    return {"status": "revoked", "id": key_id}
+
+
+@app.get("/workspace/members")
+def list_members():
+    return {"members": _db_call(access.list_members)}
+
+
+@app.post("/workspace/members")
+def set_member(body: MemberChange, request: Request):
+    """Add someone by e-mail (they get access once sign-in links their account) or change their role."""
+    return _db_call(access.set_member, body.email, body.role, by_role=request.state.principal.role or "admin")
+
+
+@app.delete("/workspace/members/{user_id}")
+def remove_member(user_id: str, request: Request):
+    if not _db_call(access.remove_member, user_id, by_role=request.state.principal.role or "admin"):
+        raise HTTPException(status_code=404, detail=f"'{user_id}' is not a member of this workspace.")
+    return {"status": "removed", "user_id": user_id}
 
 
 # ---------------------------------------------------------------------------

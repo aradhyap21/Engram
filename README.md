@@ -198,6 +198,11 @@ Every push to `main` redeploys. Free instances sleep when idle; the first reques
 | `/graph` | GET | Every node and edge with current decayed weights, for the UI (read-only) |
 | `/review` | GET | Entities flagged `NEEDS_REVIEW`, each with its most similar existing entities |
 | `/review/{id}` | POST | Resolve a review item: `{"action": "keep" \| "merge" \| "delete", "target_id": "…", "reason": "…"}` (the reason goes to the audit log) |
+| `/workspace` | GET | The workspace, actor and scopes of the key sent |
+| `/workspace/keys` | GET, POST | List keys / create one `{"name", "scopes"}` (the response shows the key once); `admin` scope |
+| `/workspace/keys/{id}` | DELETE | Revoke a key; `admin` scope |
+| `/workspace/members` | GET, POST | List members / add or change one `{"email", "role"}`; `admin` scope |
+| `/workspace/members/{user_id}` | DELETE | Remove a member; `admin` scope |
 | `/audit?entity_id=&limit=&before=` | GET | The workspace's audit log, newest first: who created, merged, edited, invalidated or deleted what, when and why, with the row before and after |
 | `/rlm/query` | POST | Recursive Language Model query over supplied context ([format](docs/rlm/query-structure.md)) |
 
@@ -240,8 +245,10 @@ python -m tests.integration.run_conflict_detection
 ## Security
 
 - **Browser access** is limited to localhost and the API's own address; requests from other websites are refused. Add trusted origins with `ENGRAM_CORS_ORIGINS`.
-- **API key**: set `ENGRAM_API_KEY` to require an `X-API-Key` header on every API route except `/health`. Enter the key in the web UI's connection settings (the status pill).
-- **Workspaces**: every memory belongs to a workspace, and every query is limited to one. On PostgreSQL, row-level security enforces that again inside the database (requests run as the `engram_app` role the migrations create; the database user in `DATABASE_URL` needs the `CREATEROLE` privilege once, which Supabase's `postgres` user has). Everything currently runs in the default workspace; per-workspace API keys and sign-in come next.
+- **API keys**: every data route takes a key in the `X-API-Key` header (or `Authorization: Bearer`). A **workspace key** (`egk_…`) works only in its workspace and only with its scopes: `read` (ask, graph, review list, audit log), `write` (store, upload, review decisions, deep query) and `admin` (manage the workspace's keys and members). `ENGRAM_API_KEY` is one key for the default workspace with every scope; while it is unset, requests without a key are allowed and act in the default workspace (local use only). Enter a key in the web UI's connection settings (the status pill). Only a hash of each key is stored.
+- **Roles**: people are members of a workspace as viewer (read), editor (read, write), admin (also manages keys and members) or owner (also manages owners; a workspace always keeps one). Members are added by e-mail and get access once sign-in links their account.
+- **Administration**: `python -m backend.admin` creates workspaces and keys and sets members from the server (`python -m backend.admin --help`); with an `admin` key the same is available at `/workspace/keys` and `/workspace/members`.
+- **Workspaces**: every memory belongs to a workspace, and every query is limited to one. On PostgreSQL, row-level security enforces that again inside the database (requests run as the `engram_app` role the migrations create; the database user in `DATABASE_URL` needs the `CREATEROLE` privilege once, which Supabase's `postgres` user has). A request works in the workspace of the key it sent.
 - **Audit log**: every create, merge, edit, invalidate and delete is recorded (who, when, why, before and after) in the same transaction as the change; requests can add to it but never change or delete it. Read it at `/audit`.
 - **Database**: only the backend connects to Postgres; the connection string never reaches the browser. On Supabase keep row-level security on so the public REST API (`anon` key) can't read or change your data.
 - **RLM deep query** runs LLM-written Python. It is isolated at the OS level — no secrets in its environment, resource limits and, on Linux, no network — but it is not a hardened sandbox. On Windows only the environment, working-directory, time and output limits apply. Read [docs/rlm/security.md](docs/rlm/security.md), and set `ENGRAM_RLM_ENABLED=0` on any server other people can reach.

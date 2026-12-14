@@ -153,10 +153,24 @@ dropped); `delete` removes the node and its edges.
   parameterised, and a session that runs arbitrary SQL could `RESET ROLE`.
   Migrations and workspace management use `db.transaction(admin=True)`, which
   runs as the tables' owner.
+- **Access (`access.py`).** The access-control middleware resolves the key a
+  request sent to a `Principal` (actor, workspace, scopes): a workspace API
+  key (`egk_<prefix>_<secret>`, looked up by SHA-256 hash, revocable,
+  `last_used_at` updated at most every five minutes), `ENGRAM_API_KEY`
+  (default workspace, every scope), or, while `ENGRAM_API_KEY` is unset and no
+  key was sent, `local` (default workspace, every scope). An unknown key is
+  always 401. GET needs `read`, other methods `write`, `/workspace/*` `admin`;
+  a key cannot create a key with scopes it lacks. The request then runs inside
+  `db.use_workspace(principal.workspace_id)` and `db.use_actor(principal.actor)`.
+  Roles (viewer, editor, admin, owner) map to the same scopes; `users`,
+  `memberships` and `api_keys` come from migration 0005, and key and
+  membership changes are audited. `python -m backend.admin` bootstraps
+  workspaces, keys and members from the server.
 - **Audit log.** Every create, update (aliases, fact text, review keep),
   merge, invalidate and delete in `memory.py` writes an `audit_log` row in the
-  same transaction: `actor` (`db.current_actor()`: `api` for HTTP requests
-  until sign-in, `system` otherwise), `at`, `action`, `entity_type`,
+  same transaction: `actor` (`db.current_actor()`: the request's
+  principal, such as `local`, `api-key:<prefix>` or `api-key:ENGRAM_API_KEY`;
+  `admin-cli` for `backend.admin`; `system` otherwise), `at`, `action`, `entity_type`,
   `entity_id`, `before` and `after` (embeddings left out) and `reason`
   (conflict-detection or resolution reasoning, or the review decision's
   reason). A merge is one entry listing the edges moved and dropped; deleting

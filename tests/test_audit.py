@@ -144,4 +144,4 @@ def test_audit_route(m):  # noqa: F811
     assert res.status_code == 200
     entries = client.get("/audit", params={"entity_id": n["id"]}).json()["entries"]
     assert [(e["action"], e["actor"], e["reason"]) for e in entries] == [
-        ("delete", "api", "duplicate"), ("create", "system", None)]
+        ("delete", "local", "duplicate"), ("create", "system", None)]
