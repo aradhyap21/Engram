@@ -158,6 +158,7 @@ class Tx:
 _pool = None
 _pool_lock = threading.Lock()
 _sqlite_ready: set[str] = set()
+_sqlite_setup_lock = threading.Lock()
 
 
 def _get_pool():
@@ -190,14 +191,20 @@ def close_pool() -> None:
 
 def _sqlite_connect() -> sqlite3.Connection:
     path = sqlite_path()
-    # WAL lets readers and a writer work at the same time; the busy timeout
-    # makes concurrent writers wait instead of failing with "database is locked".
+    # The busy timeout makes concurrent writers wait instead of failing with
+    # "database is locked".
     conn = sqlite3.connect(path, timeout=15, isolation_level=None)
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     if path not in _sqlite_ready:
-        conn.executescript(_SQLITE_SCHEMA)
-        _sqlite_ready.add(path)
+        # Once per file and process: switching to WAL (which lets readers and
+        # a writer work at the same time, and stays set in the file) needs an
+        # exclusive lock that SQLite does not wait for, so threads opening
+        # the file at once must not all try it.
+        with _sqlite_setup_lock:
+            if path not in _sqlite_ready:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.executescript(_SQLITE_SCHEMA)
+                _sqlite_ready.add(path)
     return conn
 
 
