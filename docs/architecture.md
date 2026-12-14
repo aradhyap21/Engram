@@ -37,7 +37,8 @@ backend/main.py ── FastAPI routes, CORS, error mapping
   - `POST /memory` `{text}` → `{nodes_stored, edges_stored, node_ids}`
   - `GET /memory/retrieve?query=` → `{query, paths}`
   - `GET /memory/synthesize?query=` → `{query, insight, paths_used}`
-  - `POST /memory/upload` (multipart `file`) → `{filename, chunks, chunks_failed, nodes_stored, edges_stored, node_ids}`
+  - `POST /memory/upload` (multipart `file`) → 202 `{job}`; the `ingest_document` job's result is `{filename, chunks, chunks_failed, nodes_stored, edges_stored, relationships_skipped, node_ids}`
+  - `GET /jobs/{id}`, `GET /jobs` → background job status, progress and result
   - `GET /graph` → `{nodes, edges}` with each edge's `decayed_weight`; read-only (no strengthening)
   - `GET /review` → `{items}`: nodes with `pending_review`, each with up to 4 similar `candidates`
   - `POST /review/{id}` `{action: keep|merge|delete, target_id?}`
@@ -207,6 +208,21 @@ dropped); `delete` removes the node and its edges.
 The tables are defined by the migrations in
 [`backend/migrations/postgres`](../backend/migrations/postgres) and
 [`backend/migrations/sqlite`](../backend/migrations/sqlite).
+
+### Background jobs (`jobs.py`)
+- The `jobs` table (migration 0007) is the queue. `POST /memory/upload`
+  extracts the text and chunks it in the request, then queues an
+  `ingest_document` job and answers 202; the UI polls `GET /jobs/{id}` and
+  shows "n/total chunks".
+- Workers (`ENGRAM_WORKERS` threads started with the API, default 1, or
+  `python -m backend.jobs` as a separate process) claim the oldest due job
+  with `FOR UPDATE SKIP LOCKED`, so several instances share one queue. A job
+  runs in the workspace and as the actor that queued it.
+- Progress is saved after every chunk and doubles as a heartbeat; a job left
+  `running` for 15 minutes is claimed again. A failure is retried with
+  exponential backoff (5 s, 10 s, …) up to `max_attempts` (3), resuming after
+  the last finished chunk; `jobs.PermanentError` (every chunk failed
+  extraction) fails at once.
 
 ### Migrations (`migrate.py`)
 - Numbered SQL files (`0001_baseline.sql`, `0002_….sql`), one folder per

@@ -153,6 +153,8 @@ uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
 
 Then open **http://localhost:8000** — the API serves the web UI itself. Interactive API docs are at `http://localhost:8000/docs`.
 
+File uploads are stored by a background worker that runs inside the API (`ENGRAM_WORKERS`, default 1 thread). To run workers in their own process instead, start the API with `ENGRAM_WORKERS=0` and run `python -m backend.jobs`; several API instances and workers can share one Postgres queue.
+
 Use `--host 0.0.0.0` only if other machines need access, and then set `ENGRAM_API_KEY` (see [Security](#security)).
 
 ### Web UI
@@ -194,7 +196,9 @@ Every push to `main` redeploys. Free instances sleep when idle; the first reques
 | `/memory` | POST | Store text as graph nodes and edges |
 | `/memory/retrieve?query=` | GET | Top-5 paths for a query: paths whose relations match the question first, then by memory strength; replaced facts are marked `superseded` and ranked lower |
 | `/memory/synthesize?query=` | GET | LLM insight from retrieved paths (also returns the paths) |
-| `/memory/upload` | POST | Store a PDF or Word file (multipart `file`); long documents are split into chunks |
+| `/memory/upload` | POST | Queue a PDF or Word file (multipart `file`) for storing; answers **202** with `{"job": …}`. Long documents are split into chunks |
+| `/jobs/{id}` | GET | A background job's `status` (`queued`, `running`, `succeeded`, `failed`), `progress` (`done` of `total` chunks) and, when done, its `result` (`chunks`, `chunks_failed`, `nodes_stored`, `edges_stored`, `node_ids`) |
+| `/jobs` | GET | The workspace's recent jobs |
 | `/graph` | GET | Every node and edge with current decayed weights, for the UI (read-only) |
 | `/review` | GET | Entities flagged `NEEDS_REVIEW`, each with its most similar existing entities |
 | `/review/{id}` | POST | Resolve a review item: `{"action": "keep" \| "merge" \| "delete", "target_id": "…", "reason": "…"}` (the reason goes to the audit log) |
