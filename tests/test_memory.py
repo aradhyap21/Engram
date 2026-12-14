@@ -89,11 +89,13 @@ def test_get_node_missing_or_malformed_id_is_none(m):
     assert m.get_node("not-a-uuid") is None
 
 
-def test_update_node_strength(m):
+def test_reinforce_node(m):
     node = m.upsert_node("A", "concept")
-    m.update_node_strength(node["id"], 1.5, 3)
+    m.reinforce_node(node["id"], 0.5)
+    m.reinforce_node(node["id"])
     stored = m.get_node(node["id"])
-    assert (stored["strength"], stored["access_count"]) == (1.5, 3)
+    assert stored["strength"] == pytest.approx(1.6)
+    assert stored["access_count"] == 2
 
 
 def test_update_node_aliases_deduplicates(m):
@@ -244,6 +246,44 @@ def test_parallel_inserts_all_land(m):
         t.join()
     assert errors == []
     assert len(m.get_all_nodes()) == 20
+
+
+def _in_parallel(fn, n=20):
+    errors = []
+
+    def work(i):
+        try:
+            fn(i)
+        except Exception as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+
+
+def test_parallel_reinforcement_loses_no_updates(m):
+    node = m.upsert_node("popular", "concept")
+    _in_parallel(lambda _i: m.reinforce_node(node["id"], 0.1))
+    stored = m.get_node(node["id"])
+    assert stored["access_count"] == 20
+    assert stored["strength"] == pytest.approx(3.0)
+
+
+def test_parallel_upserts_of_one_name_create_one_node(m):
+    ids = set()
+    _in_parallel(lambda _i: ids.add(m.upsert_node("Sarah", "person")["id"]))
+    assert len(ids) == 1
+    assert len(m.get_all_nodes()) == 1
+
+
+def test_parallel_alias_updates_all_land(m):
+    node = _node(m, "A")
+    _in_parallel(lambda i: m.update_node_aliases(node["id"], [f"alias-{i}"]))
+    assert {f"alias-{i}" for i in range(20)} <= set(m.get_node(node["id"])["aliases"])
 
 
 def test_supabase_settings_without_database_url_refuse_to_start(monkeypatch):
