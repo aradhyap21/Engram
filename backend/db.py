@@ -7,7 +7,10 @@ One small layer over two databases:
   ``postgresql://user:password@host:5432/dbname``. Connections come from a
   pool, and every unit of work runs in one transaction.
 * **SQLite** (local development) otherwise: a file at ``ENGRAM_SQLITE_PATH``
-  (default ``backend/memorymesh.db``), created on first use.
+  (default ``backend/memorymesh.db``), created and upgraded on first use.
+
+Tables are created by the migrations in ``backend/migrations`` (see
+``backend/migrate.py``).
 
 SQL is written once with ``?`` placeholders; they become ``%s`` on Postgres.
 Rows come back as plain dicts with JSON-friendly values: ids and timestamps
@@ -33,37 +36,6 @@ BOOL_COLUMNS = frozenset({"pending_review"})
 
 _DEFAULT_SQLITE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memorymesh.db")
 
-_SQLITE_SCHEMA = """
-CREATE TABLE IF NOT EXISTS nodes (
-    id TEXT PRIMARY KEY,
-    content TEXT NOT NULL UNIQUE,
-    entity_type TEXT,
-    canonical_name TEXT,
-    aliases TEXT DEFAULT '[]',
-    embedding TEXT,
-    pending_review INTEGER DEFAULT 0,
-    source_mention TEXT,
-    model_used TEXT,
-    decided_at TEXT,
-    reasoning TEXT,
-    strength REAL DEFAULT 1.0,
-    access_count INTEGER DEFAULT 0,
-    created_at TEXT
-);
-CREATE TABLE IF NOT EXISTS edges (
-    id TEXT PRIMARY KEY,
-    from_id TEXT,
-    to_id TEXT,
-    relationship TEXT,
-    fact_text TEXT,
-    valid_at TEXT,
-    invalid_at TEXT,
-    weight REAL DEFAULT 1.0,
-    created_at TEXT,
-    FOREIGN KEY(from_id) REFERENCES nodes(id),
-    FOREIGN KEY(to_id) REFERENCES nodes(id)
-);
-"""
 
 
 class DatabaseError(RuntimeError):
@@ -154,6 +126,21 @@ class Tx:
         cur = self._conn.execute(self._sql(sql), tuple(params))
         return cur.rowcount
 
+    def script(self, sql: str) -> None:
+        """Run several ``;``-separated statements (no parameters) in this transaction."""
+        if self._pg:
+            self._conn.execute(sql)
+            return
+        # sqlite3's executescript() commits first, so run statements one by one.
+        for statement in _split_sql(sql):
+            self._conn.execute(statement)
+
+
+def _split_sql(sql: str) -> list[str]:
+    """Split a migration into statements. Migrations keep ``;`` out of strings and comments."""
+    lines = [line for line in sql.splitlines() if not line.strip().startswith("--")]
+    return [s.strip() for s in "\n".join(lines).split(";") if s.strip()]
+
 
 _pool = None
 _pool_lock = threading.Lock()
@@ -196,7 +183,17 @@ def _sqlite_connect() -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     if path not in _sqlite_ready:
-        conn.executescript(_SQLITE_SCHEMA)
+        from . import migrate  # noqa: PLC0415  (migrate imports this module)
+
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            migrate.upgrade_tx(Tx(conn, False), "sqlite")
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            conn.close()
+            raise
         _sqlite_ready.add(path)
     return conn
 
@@ -249,5 +246,5 @@ def transaction() -> Iterator[Tx]:
 
 
 def reset_sqlite_cache() -> None:
-    """Forget which SQLite files have their tables created (tests)."""
+    """Forget which SQLite files have been migrated (tests)."""
     _sqlite_ready.clear()

@@ -3,22 +3,20 @@ backend/memory.py against real databases.
 
 Every test runs on SQLite (a temporary file). When ENGRAM_TEST_DATABASE_URL
 points at an empty, disposable PostgreSQL database, every test runs there as
-well, after backend/schema.sql has been applied; CI does this. The tables in
-that database are dropped and recreated for each test.
+well; CI does this. The tables in that database are dropped and recreated by
+the migrations for each test.
 
     ENGRAM_TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/engram_test pytest
 """
 
 import os
 import threading
-from pathlib import Path
-
 import pytest
 
 from backend import db
 from backend import memory
+from backend import migrate
 
-SCHEMA = Path(__file__).resolve().parents[1] / "backend" / "schema.sql"
 PG_URL = os.getenv("ENGRAM_TEST_DATABASE_URL", "")
 
 
@@ -34,15 +32,20 @@ def m(request, tmp_path, monkeypatch):
 
     if not PG_URL:
         pytest.skip("set ENGRAM_TEST_DATABASE_URL to run against PostgreSQL")
+    reset_postgres()
+    db.close_pool()
+    monkeypatch.setenv("DATABASE_URL", PG_URL)
+    migrate.upgrade()
+    yield memory
+    db.close_pool()
+
+
+def reset_postgres() -> None:
+    """Drop every Engram table in the test database."""
     import psycopg
 
     with psycopg.connect(PG_URL, autocommit=True) as conn:
-        conn.execute("DROP TABLE IF EXISTS public.edges, public.nodes CASCADE")
-        conn.execute(SCHEMA.read_text())
-    db.close_pool()
-    monkeypatch.setenv("DATABASE_URL", PG_URL)
-    yield memory
-    db.close_pool()
+        conn.execute("DROP TABLE IF EXISTS public.edges, public.nodes, public.schema_migrations CASCADE")
 
 
 def _node(m, content, pending=False):

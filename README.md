@@ -59,7 +59,8 @@ Engram/
 │   ├── memory.py                # Data layer
 │   ├── db.py                    # PostgreSQL / SQLite connection
 │   ├── upload.py                # Document parsing
-│   ├── schema.sql               # Database schema
+│   ├── migrate.py               # Schema migrations (python -m backend.migrate)
+│   ├── migrations/              # Versioned SQL, one folder per database
 │   └── rlm/                     # Recursive Language Model engine & routes
 ├── frontend/                    # Web UI (no build step; Cytoscape.js in vendor/)
 ├── tests/                       # Unit tests (pytest)
@@ -124,24 +125,21 @@ A replacement chat model must support forced tool calls. If you change the embed
 
 ### Database
 
-For a new PostgreSQL database, run [`backend/schema.sql`](backend/schema.sql) once (in the Supabase **SQL Editor**, or `psql "$DATABASE_URL" -f backend/schema.sql`). It creates the `nodes` and `edges` tables. On Supabase leave row-level security on: Engram connects as the tables' owner, which RLS does not restrict, while the public REST API stays closed.
+The schema is created and upgraded by versioned migrations in [`backend/migrations/`](backend/migrations). The API applies any pending ones when it starts, so a new, empty database needs no setup. To apply them yourself (and start the API with `ENGRAM_AUTO_MIGRATE=0`):
+
+```bash
+python -m backend.migrate            # apply pending migrations
+python -m backend.migrate --status   # list applied and pending ones
+```
+
+Migrations are recorded in a `schema_migrations` table and applied in one transaction, so a failed upgrade changes nothing. They also enable row-level security on Supabase, which keeps the public REST API closed; Engram connects as the tables' owner, which RLS does not restrict.
 
 <details>
 <summary>Upgrading a database created by an older version</summary>
 
 Engram used to reach Supabase through its REST API with `SUPABASE_URL` and `SUPABASE_KEY`. It now connects to Postgres directly: set `DATABASE_URL` (see Configuration) and remove the two old settings. Engram refuses to start while `SUPABASE_URL` is set without `DATABASE_URL`, so it can't silently switch to an empty SQLite file.
 
-Add the `reasoning` column, if the tables predate it:
-
-```sql
-alter table public.nodes add column if not exists reasoning text;
-```
-
-Earlier versions wrote decayed weights back into `edges.weight` on every retrieval, so weights shrank each time. Weights are now always stored as `1.0`; undo the old damage with:
-
-```sql
-update public.edges set weight = 1.0 where weight <> 1.0;
-```
+A database created from the old `backend/schema.sql` is adopted by the first migration as it is: the missing `reasoning` column is added and edge weights that older versions decayed in place are reset to `1.0`. No manual SQL is needed.
 
 </details>
 

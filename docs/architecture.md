@@ -134,11 +134,12 @@ dropped); `delete` removes the node and its edges.
   (a `RuntimeError`, so the API answers 503).
 - **PostgreSQL** when `DATABASE_URL` is set: a `psycopg` connection pool
   (`ENGRAM_DB_POOL_SIZE`, default 10) with server-side prepared statements off,
-  so the Supabase transaction pooler works. Run `schema.sql` once first.
+  so the Supabase transaction pooler works.
 - **SQLite** otherwise: `ENGRAM_SQLITE_PATH` (default `backend/memorymesh.db`,
   gitignored), tables created on first use, WAL mode and a busy timeout so the
   UI's overlapping requests don't fail with "database is locked". There is no
   automatic switch between the two: if Postgres is down, requests fail with 503.
+- Tables come from the migrations (below).
 - Rows come back as dicts with ids and timestamps as strings, `aliases` and
   `embedding` as lists and `pending_review` as a bool, whichever database is used.
 - Embeddings are stored as JSON; similarity search runs in Python.
@@ -154,7 +155,22 @@ dropped); `delete` removes the node and its edges.
 
 ## Data model
 
-See [`backend/schema.sql`](../backend/schema.sql).
+The tables are defined by the migrations in
+[`backend/migrations/postgres`](../backend/migrations/postgres) and
+[`backend/migrations/sqlite`](../backend/migrations/sqlite).
+
+### Migrations (`migrate.py`)
+- Numbered SQL files (`0001_baseline.sql`, `0002_….sql`), one folder per
+  database with the same versions in each. Never edit one that has shipped;
+  add the next number.
+- `schema_migrations` records what has been applied. Pending migrations run in
+  order in one transaction, so a failure applies none of them. On Postgres a
+  transaction-level advisory lock serialises concurrent runs.
+- The API runs them at startup (`ENGRAM_AUTO_MIGRATE=0` turns that off), the
+  SQLite file is migrated when first opened, and `python -m backend.migrate`
+  runs them by hand (`--status` lists them).
+- `0001_baseline` uses `IF NOT EXISTS`, so databases created from the old
+  `schema.sql` adopt it unchanged.
 
 | Table | Key columns |
 |-------|-------------|
