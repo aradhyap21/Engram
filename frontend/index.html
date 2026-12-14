@@ -72,6 +72,10 @@
             <span>Drop a PDF, Word or text file</span>
             <small>or <u>browse</u> · long files are split into chunks</small>
           </label>
+          <div id="collection-row" hidden>
+            <label class="label" for="store-collection">Collection <span class="muted">(who may read these facts)</span></label>
+            <select id="store-collection"><option value="">Everyone in the workspace</option></select>
+          </div>
           <button type="submit" class="btn primary" id="store-submit">Store memory</button>
         </form>
         <h3 class="eyebrow">Recent</h3>
@@ -161,11 +165,26 @@
 
   <dialog id="settings">
     <form method="dialog" class="dialog-body" id="settings-form">
+      <section id="signin" hidden>
+        <h2>Sign in</h2>
+        <p class="muted small">This server asks you to sign in with your work account.</p>
+        <div class="row" id="signin-buttons"></div>
+      </section>
+      <section id="account" hidden>
+        <h2>Account</h2>
+        <p class="small">Signed in as <b id="account-email"></b></p>
+        <label class="label" for="workspace-select">Workspace</label>
+        <div class="row between">
+          <select id="workspace-select"></select>
+          <button type="button" class="btn ghost sm" id="signout">Sign out</button>
+        </div>
+        <p class="muted small" id="account-role"></p>
+      </section>
       <h2>API connection</h2>
       <p class="muted small">Start the backend with <code>uvicorn backend.main:app --port 8000</code> and open <code>http://localhost:8000</code>, or point this page at another address.</p>
       <label class="label" for="api-base">API base URL</label>
       <input id="api-base" type="url" placeholder="http://localhost:8000" required>
-      <label class="label" for="api-key">API key <span class="muted">(only if the server sets ENGRAM_API_KEY)</span></label>
+      <label class="label" for="api-key">API key <span class="muted">(instead of signing in; leave empty if the server needs none)</span></label>
       <input id="api-key" type="password" autocomplete="off" placeholder="Leave empty for none">
       <div class="row end">
         <button type="button" class="btn ghost" id="settings-cancel">Cancel</button>

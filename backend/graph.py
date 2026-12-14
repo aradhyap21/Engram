@@ -448,16 +448,15 @@ def _persist_source_strengths(
 ) -> None:
     """
     Recall strengthens memory: add 0.1 to strength and 1 to access_count for
-    every source node. Failures are swallowed so retrieval still returns.
+    every source node. The database adds to its stored values, so parallel
+    retrievals don't overwrite each other. Failures are swallowed so retrieval
+    still returns.
     """
     for node_id in source_ids:
-        node = node_lookup.get(node_id)
-        if node is None:
+        if node_id not in node_lookup:
             continue
         try:
-            memory_module.update_node_strength(
-                node_id, node.get("strength", 1.0) + 0.1, node.get("access_count", 0) + 1
-            )
+            memory_module.reinforce_node(node_id, 0.1)
         except Exception:
             pass
 

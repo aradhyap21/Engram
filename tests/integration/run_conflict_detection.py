@@ -1,22 +1,20 @@
 import os
 from dotenv import load_dotenv
 
-# Point Supabase at an address that cannot resolve *before* importing the
-# backend, so every call falls back to the local SQLite file. load_dotenv does
-# not override variables that are already set, so .env cannot undo this.
-os.environ["SUPABASE_URL"] = "https://local-only.invalid"
-os.environ["SUPABASE_KEY"] = "local-only"
+import tempfile
+
+# Use a fresh SQLite file, never your database: set these *before* importing
+# the backend. load_dotenv does not override variables that are already set
+# (even to ""), so .env cannot undo this.
+for _var in ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_KEY"):
+    os.environ[_var] = ""
+os.environ["ENGRAM_SQLITE_PATH"] = os.path.join(tempfile.mkdtemp(prefix="engram-it-"), "engram.db")
 load_dotenv()
 
 from backend.main import store_memory, MemoryRequest
-from backend.memory import DB_FILE, _init_local_db, get_all_edges, get_active_edges, get_all_nodes
+from backend.memory import get_all_edges, get_active_edges, get_all_nodes
 
 def main():
-    # Setup test by clearing the local db
-    if os.path.exists(DB_FILE):
-        os.remove(DB_FILE)
-    _init_local_db()
-
     # Step 1: Insert first mention
     print("Ingesting Fact 1...")
     req1 = MemoryRequest(text="Sarah Chen lives in Boston (2021).")
