@@ -298,3 +298,10 @@ def test_supabase_settings_without_database_url_refuse_to_start(monkeypatch):
         importlib.reload(memory)
     monkeypatch.setenv("SUPABASE_URL", "")
     importlib.reload(memory)
+
+
+def test_nodes_without_embeddings(m):
+    _node(m, "A")
+    full, light = m.get_all_nodes()[0], m.get_all_nodes(with_embeddings=False)[0]
+    assert full["embedding"] == [1.0, 0.0] and "embedding" not in light
+    assert set(full) - set(light) == {"embedding"}

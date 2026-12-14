@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from dotenv import load_dotenv
 
 from . import db
+from .models import EMBEDDING_MODEL
 
 load_dotenv()
 
@@ -138,10 +139,21 @@ def upsert_node(content: str, entity_type: str) -> dict:
         return node
 
 
-def get_all_nodes() -> list[dict]:
-    """Return every node."""
+_NODE_COLUMNS_WITHOUT_EMBEDDING = (
+    "id, workspace_id, content, entity_type, canonical_name, aliases, embedding_model, pending_review, "
+    "source_mention, model_used, decided_at, reasoning, strength, access_count, created_at"
+)
+
+
+def get_all_nodes(with_embeddings: bool = True) -> list[dict]:
+    """
+    Every node of the current workspace. ``with_embeddings=False`` leaves the
+    embedding out, which makes the rows far smaller (retrieval and the graph
+    view don't need it).
+    """
+    columns = "*" if with_embeddings else _NODE_COLUMNS_WITHOUT_EMBEDDING
     with db.transaction() as tx:
-        return tx.query("SELECT * FROM nodes WHERE workspace_id = ?", (tx.workspace_id,))
+        return tx.query(f"SELECT {columns} FROM nodes WHERE workspace_id = ?", (tx.workspace_id,))
 
 
 def get_node(node_id: str) -> dict | None:
@@ -169,8 +181,8 @@ def reinforce_node(node_id: str, amount: float = 0.1) -> None:
 def insert_resolved_node(content: str, entity_type: str, **kwargs) -> dict:
     """
     Insert a new node with entity-resolution fields. *kwargs* may include
-    embedding, canonical_name, aliases, pending_review, source_mention,
-    model_used, decided_at and reasoning.
+    embedding, embedding_model (default: the configured model), canonical_name,
+    aliases, pending_review, source_mention, model_used, decided_at and reasoning.
 
     If a node with this exact name already exists where names are unique
     (the SQLite schema), that node is returned instead of failing ingestion.
@@ -180,14 +192,15 @@ def insert_resolved_node(content: str, entity_type: str, **kwargs) -> dict:
             node = _first(
                 tx.query(
                     "INSERT INTO nodes (id, workspace_id, content, entity_type, canonical_name, aliases, "
-                    "embedding, pending_review, source_mention, model_used, decided_at, reasoning, "
-                    "strength, access_count, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, 0, ?) RETURNING *",
+                    "embedding, embedding_model, pending_review, source_mention, model_used, decided_at, "
+                    "reasoning, strength, access_count, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, 0, ?) RETURNING *",
                     (
                         _new_id(), tx.workspace_id, content, entity_type,
                         kwargs.get("canonical_name"),
                         db.json_param(kwargs.get("aliases") or []),
-                        db.json_param(kwargs.get("embedding") or None),
+                        db.vector_param(kwargs.get("embedding")),
+                        (kwargs.get("embedding_model") or EMBEDDING_MODEL) if kwargs.get("embedding") else None,
                         bool(kwargs.get("pending_review", False)),
                         kwargs.get("source_mention"),
                         kwargs.get("model_used"),
@@ -340,9 +353,20 @@ def _cosine_similarity(vec1: list[float], vec2: list[float]) -> float:
 
 
 def get_similar_candidates(
-    mention_embedding: list[float], threshold: float = 0.75, k: int = 5
+    mention_embedding: list[float], threshold: float = 0.75, k: int = 5, model: str | None = None
 ) -> list[dict]:
-    """The *k* nodes most similar to *mention_embedding* above *threshold*."""
+    """
+    The *k* nodes of the current workspace most similar (cosine) to
+    *mention_embedding*, at or above *threshold*, best first. Only embeddings
+    of the same size and model (or of unknown model) are compared.
+
+    Postgres searches with a pgvector HNSW index; SQLite scans in Python.
+    """
+    if not mention_embedding:
+        return []
+    model = model or EMBEDDING_MODEL
+    if db.dialect() == "postgres":
+        return _pg_similar(mention_embedding, threshold, k, model)
     candidates = []
     for node in get_all_nodes():
         emb = node.get("embedding")
@@ -353,12 +377,74 @@ def get_similar_candidates(
                 continue
         if not isinstance(emb, list) or len(emb) != len(mention_embedding):
             continue
+        if node.get("embedding_model") not in (None, model):
+            continue
         sim = _cosine_similarity(mention_embedding, emb)
         if sim >= threshold:
             node["_similarity"] = sim
             candidates.append(node)
     candidates.sort(key=lambda x: x["_similarity"], reverse=True)
     return candidates[:k]
+
+
+#: Largest embedding sizes pgvector can index: vector up to 2000, halfvec up to 4000.
+_VECTOR_INDEX_MAX, _HALFVEC_INDEX_MAX = 2000, 4000
+_indexed_dims: set[int] = set()
+_pgvector_version: tuple[int, ...] | None = None
+
+
+def _vector_type(dims: int) -> tuple[str, str] | None:
+    """(SQL type, operator class) used to index embeddings of *dims*, or None if too large."""
+    if dims <= _VECTOR_INDEX_MAX:
+        return f"vector({dims})", "vector_cosine_ops"
+    if dims <= _HALFVEC_INDEX_MAX and (_pgvector_version or (0,)) >= (0, 7):
+        return f"halfvec({dims})", "halfvec_cosine_ops"
+    return None
+
+
+def _ensure_vector_index(dims: int) -> None:
+    """Create the partial HNSW index for embeddings of *dims* once (as the tables' owner)."""
+    global _pgvector_version
+    if dims in _indexed_dims:
+        return
+    with db.transaction(admin=True) as tx:
+        if _pgvector_version is None:
+            row = tx.one("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+            _pgvector_version = tuple(int(p) for p in (row or {}).get("extversion", "0").split(".") if p.isdigit())
+        kind = _vector_type(dims)
+        if kind is not None:
+            sql_type, opclass = kind
+            tx.execute(
+                f"CREATE INDEX IF NOT EXISTS nodes_embedding_hnsw_{dims} ON nodes "
+                f"USING hnsw ((embedding::{sql_type}) {opclass}) WHERE vector_dims(embedding) = {dims}"
+            )
+    _indexed_dims.add(dims)
+
+
+def _pg_similar(mention_embedding: list[float], threshold: float, k: int, model: str) -> list[dict]:
+    dims = int(len(mention_embedding))
+    try:
+        _ensure_vector_index(dims)
+    except db.DatabaseError:
+        pass  # another instance is creating it, or no rights: search still works, unindexed
+    kind = _vector_type(dims)
+    # The expression and the dims predicate match the partial index exactly, so it is used.
+    expr = f"embedding::{kind[0]}" if kind else "embedding"
+    query_type = kind[0] if kind else "vector"
+    with db.transaction() as tx:
+        if (_pgvector_version or (0,)) >= (0, 8):
+            # Keep scanning the index until enough rows of this workspace are found.
+            tx.execute("SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)")
+        rows = tx.query(
+            f"SELECT *, 1 - ({expr} <=> ?::{query_type}) AS _similarity FROM nodes "
+            f"WHERE workspace_id = ? AND vector_dims(embedding) = {dims} "
+            f"AND (embedding_model = ? OR embedding_model IS NULL) "
+            f"ORDER BY {expr} <=> ?::{query_type} LIMIT ?",
+            (db.vector_param(mention_embedding), tx.workspace_id, model, db.vector_param(mention_embedding), k * 2),
+        )
+    found = [r for r in rows if r["_similarity"] is not None and r["_similarity"] >= threshold]
+    found.sort(key=lambda r: r["_similarity"], reverse=True)
+    return found[:k]
 
 
 # ---------------------------------------------------------------------------

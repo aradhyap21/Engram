@@ -40,8 +40,8 @@ create table public.edges (
 create index on public.nodes (content);
 create index on public.edges (from_id);
 create index on public.edges (to_id);
-insert into public.nodes (id, content) values
-    ('00000000-0000-0000-0000-000000000001', 'A'), ('00000000-0000-0000-0000-000000000002', 'B');
+insert into public.nodes (id, content, embedding) values
+    ('00000000-0000-0000-0000-000000000001', 'A', '[0.6, 0.8]'), ('00000000-0000-0000-0000-000000000002', 'B', null);
 insert into public.edges (from_id, to_id, relationship, weight) values
     ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002', 'causes', 0.3);
 """
@@ -129,6 +129,8 @@ def test_database_from_old_schema_sql_is_adopted(database):
     with db.transaction() as tx:
         assert tx.one("SELECT count(*) AS n FROM nodes")["n"] == 2
         assert tx.one("SELECT weight FROM edges")["weight"] == 1.0
+        embeddings = {r["content"]: r["embedding"] for r in tx.query("SELECT content, embedding FROM nodes")}
+        assert embeddings == {"A": [0.6, 0.8], "B": None}
         tx.execute("UPDATE nodes SET reasoning = 'ok'")
         indexes = tx.query("SELECT indexname FROM pg_indexes WHERE tablename IN ('nodes', 'edges')")
     # The old unnamed indexes were reused (or replaced), not duplicated.

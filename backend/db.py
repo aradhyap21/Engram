@@ -126,6 +126,13 @@ def json_param(value: Any) -> Any:
     return json.dumps(value)
 
 
+def vector_param(value: Sequence[float] | None) -> Any:
+    """Wrap an embedding for the embedding column (pgvector on Postgres, JSON on SQLite)."""
+    if not value:
+        return None
+    return json.dumps([float(v) for v in value])
+
+
 def _clean(column: str, value: Any) -> Any:
     if value is None:
         return None

@@ -82,7 +82,7 @@ Engram/
 ### Prerequisites
 
 - Python 3.10+
-- PostgreSQL 13+, for example a [Supabase](https://supabase.com) project (optional: without it Engram uses a local SQLite file)
+- PostgreSQL 13+ with the [pgvector](https://github.com/pgvector/pgvector) extension (0.7+ recommended), for example a [Supabase](https://supabase.com) project, where it is built in (optional: without it Engram uses a local SQLite file)
 - An [NVIDIA NIM](https://build.nvidia.com) API key
 
 ### Installation
@@ -132,7 +132,7 @@ python -m backend.migrate            # apply pending migrations
 python -m backend.migrate --status   # list applied and pending ones
 ```
 
-Migrations are recorded in a `schema_migrations` table and applied in one transaction, so a failed upgrade changes nothing. They also enable row-level security on Supabase, which keeps the public REST API closed; Engram connects as the tables' owner, which RLS does not restrict.
+The migrations enable the `vector` extension; outside Supabase, a database user that may not create extensions needs a superuser to run `create extension vector;` once. Migrations are recorded in a `schema_migrations` table and applied in one transaction, so a failed upgrade changes nothing. They also enable row-level security on Supabase, which keeps the public REST API closed; Engram connects as the tables' owner, which RLS does not restrict.
 
 <details>
 <summary>Upgrading a database created by an older version</summary>
