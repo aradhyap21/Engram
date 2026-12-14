@@ -135,8 +135,8 @@ def test_database_from_old_schema_sql_is_adopted(database):
         indexes = tx.query("SELECT indexname FROM pg_indexes WHERE tablename IN ('nodes', 'edges')")
     # The old unnamed indexes were reused (or replaced), not duplicated.
     assert sorted(i["indexname"] for i in indexes) == [
-        "edges_from_id_idx", "edges_pkey", "edges_to_id_idx", "edges_workspace_idx",
-        "nodes_pkey", "nodes_workspace_content_idx", "nodes_workspace_id_id_key",
+        "edges_collection_idx", "edges_from_id_idx", "edges_pkey", "edges_to_id_idx", "edges_workspace_idx",
+        "nodes_collection_idx", "nodes_pkey", "nodes_workspace_content_idx", "nodes_workspace_id_id_key",
     ]
 
 

@@ -232,6 +232,30 @@ The tables are defined by the migrations in
   `docker-compose.yml` (image + `pgvector/pgvector:pg16`). CI builds the image
   and starts it against Postgres until `/ready` passes.
 
+### Collections (`collections_.py`)
+
+- Tables `collections`, `groups`, `group_members` and `collection_groups`
+  (migration 0009); `edges.collection_id`, `nodes.collection_id` (where an
+  entity was first stored) and `audit_log.collection_id`, all nullable
+  (null = the whole workspace).
+- A principal carries the collections it may read (`Principal.collections`;
+  None = all). Admins, owners, API keys and local mode read all; a signed-in
+  viewer or editor reads collections without groups plus those granted to
+  their groups (`readable_for`). The middleware runs the request inside
+  `db.use_collections`; `db.transaction` also sets `engram.collections`
+  (`*` or a comma-separated id list) for the PostgreSQL policy.
+- `memory._readable` filters facts and audit entries; `memory._visible_nodes`
+  shows a node when its own collection is readable or a readable fact
+  touches it. Entity resolution searches every node (entities are shared);
+  the review queue only visible ones. Delete and merge are refused when the
+  entities have facts the request cannot read.
+- New facts go into `db.use_collection(...)`, set from the `collection` of
+  `POST /memory` and `/memory/upload` after `resolve_writable` checks it is
+  readable. Upload jobs carry the collection and the creator's readable
+  list in their payload and run inside both.
+- PostgreSQL: a restrictive `collection_access` policy on `edges` and
+  `audit_log` (on top of `workspace_isolation`).
+
 ### Sign-in (`sso.py`)
 
 OpenID Connect, configured by `ENGRAM_OIDC_PROVIDERS`, `ENGRAM_SECRET_KEY`

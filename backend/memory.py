@@ -75,13 +75,71 @@ def _snapshot(row: dict | None) -> dict | None:
 
 
 def _audit(tx: db.Tx, action: str, entity_type: str, entity_id: str | None,
-           before: dict | None = None, after: dict | None = None, reason: str | None = None) -> None:
+           before: dict | None = None, after: dict | None = None, reason: str | None = None,
+           collection_id: str | None = None) -> None:
+    # The entry is readable by whoever may read the row it describes.
+    if collection_id is None:
+        collection_id = (after or {}).get("collection_id") or (before or {}).get("collection_id")
     tx.execute(
-        "INSERT INTO audit_log (id, workspace_id, at, actor, action, entity_type, entity_id, before, after, reason) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO audit_log (id, workspace_id, at, actor, action, entity_type, entity_id, before, after, reason, "
+        "collection_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (_new_id(), tx.workspace_id, _now(), db.current_actor(), action, entity_type, entity_id,
-         db.json_param(_snapshot(before)), db.json_param(_snapshot(after)), reason),
+         db.json_param(_snapshot(before)), db.json_param(_snapshot(after)), reason, collection_id),
     )
+
+
+# ---------------------------------------------------------------------------
+# Collections: which facts the current request may read
+# ---------------------------------------------------------------------------
+
+
+def _readable(column: str) -> tuple[str, list]:
+    """SQL (starting with AND) limiting *column* to collections the current request may read."""
+    readable = db.current_collections()
+    if readable is None:
+        return "", []
+    if not readable:
+        return f" AND {column} IS NULL", []
+    marks = ", ".join("?" for _ in readable)
+    return f" AND ({column} IS NULL OR {column} IN ({marks}))", list(readable)
+
+
+def _visible_nodes(alias: str = "nodes") -> tuple[str, list]:
+    """
+    SQL (starting with AND) limiting nodes to those the current request may
+    see: stored in a readable collection (or none), or touched by a readable fact.
+    """
+    readable = db.current_collections()
+    if readable is None:
+        return "", []
+    own, own_params = _readable(f"{alias}.collection_id")
+    edge, edge_params = _readable("e.collection_id")
+    return (
+        f" AND ((1 = 1{own}) OR EXISTS (SELECT 1 FROM edges e WHERE e.workspace_id = {alias}.workspace_id "
+        f"AND (e.from_id = {alias}.id OR e.to_id = {alias}.id){edge}))",
+        own_params + edge_params,
+    )
+
+
+def _hidden_facts(node_ids: list[str]) -> int:
+    """How many facts touching *node_ids* the current request may not read."""
+    readable = db.current_collections()
+    if readable is None:
+        return 0
+    marks = ", ".join("?" for _ in node_ids)
+    hidden = "collection_id IS NOT NULL"
+    params: list = []
+    if readable:
+        hidden += f" AND collection_id NOT IN ({', '.join('?' for _ in readable)})"
+        params = list(readable)
+    # Counted outside the request's collection limit, which would hide them.
+    with db.use_collections(None), db.transaction() as tx:
+        row = tx.one(
+            f"SELECT COUNT(*) AS n FROM edges WHERE workspace_id = ? AND (from_id IN ({marks}) OR to_id IN ({marks})) "
+            f"AND {hidden}",
+            [tx.workspace_id, *node_ids, *node_ids, *params],
+        )
+    return int(row["n"]) if row else 0
 
 
 def get_audit_log(entity_id: str | None = None, limit: int = 100, before: str | None = None) -> list[dict]:
@@ -98,6 +156,9 @@ def get_audit_log(entity_id: str | None = None, limit: int = 100, before: str | 
         if before:
             sql += " AND at < ?"
             params.append(before)
+        extra, extra_params = _readable("collection_id")
+        sql += extra
+        params.extend(extra_params)
         sql += " ORDER BY at DESC, id LIMIT ?"
         params.append(limit)
         return tx.query(sql, params)
@@ -130,8 +191,9 @@ def upsert_node(content: str, entity_type: str) -> dict:
         node = _first(
             tx.query(
                 "INSERT INTO nodes (id, workspace_id, content, entity_type, strength, access_count, aliases, "
-                "created_at) VALUES (?, ?, ?, ?, 1.0, 0, ?, ?) RETURNING *",
-                (_new_id(), tx.workspace_id, content, entity_type, db.json_param([]), _now()),
+                "created_at, collection_id) VALUES (?, ?, ?, ?, 1.0, 0, ?, ?, ?) RETURNING *",
+                (_new_id(), tx.workspace_id, content, entity_type, db.json_param([]), _now(),
+                 db.current_collection()),
             ),
             f"Insert of node '{content}'",
         )
@@ -141,27 +203,32 @@ def upsert_node(content: str, entity_type: str) -> dict:
 
 _NODE_COLUMNS_WITHOUT_EMBEDDING = (
     "id, workspace_id, content, entity_type, canonical_name, aliases, embedding_model, pending_review, "
-    "source_mention, model_used, decided_at, reasoning, strength, access_count, created_at"
+    "source_mention, model_used, decided_at, reasoning, strength, access_count, created_at, collection_id"
 )
 
 
-def get_all_nodes(with_embeddings: bool = True) -> list[dict]:
+def get_all_nodes(with_embeddings: bool = True, visible_only: bool = True) -> list[dict]:
     """
-    Every node of the current workspace. ``with_embeddings=False`` leaves the
+    Every node of the current workspace that the request may see (see
+    :func:`_visible_nodes`; ``visible_only=False`` for entity resolution,
+    which matches against every entity). ``with_embeddings=False`` leaves the
     embedding out, which makes the rows far smaller (retrieval and the graph
     view don't need it).
     """
     columns = "*" if with_embeddings else _NODE_COLUMNS_WITHOUT_EMBEDDING
+    extra, params = _visible_nodes() if visible_only else ("", [])
     with db.transaction() as tx:
-        return tx.query(f"SELECT {columns} FROM nodes WHERE workspace_id = ?", (tx.workspace_id,))
+        return tx.query(f"SELECT {columns} FROM nodes WHERE workspace_id = ?{extra}", [tx.workspace_id, *params])
 
 
 def get_node(node_id: str) -> dict | None:
-    """Return a single node by id, or ``None`` if it does not exist."""
+    """Return a single node by id, or ``None`` if it does not exist or is not visible."""
     if not _is_uuid(node_id):
         return None
+    extra, params = _visible_nodes()
     with db.transaction() as tx:
-        return tx.one("SELECT * FROM nodes WHERE workspace_id = ? AND id = ?", (tx.workspace_id, node_id))
+        return tx.one(f"SELECT * FROM nodes WHERE workspace_id = ? AND id = ?{extra}",
+                      [tx.workspace_id, node_id, *params])
 
 
 def reinforce_node(node_id: str, amount: float = 0.1) -> None:
@@ -193,8 +260,8 @@ def insert_resolved_node(content: str, entity_type: str, **kwargs) -> dict:
                 tx.query(
                     "INSERT INTO nodes (id, workspace_id, content, entity_type, canonical_name, aliases, "
                     "embedding, embedding_model, pending_review, source_mention, model_used, decided_at, "
-                    "reasoning, strength, access_count, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, 0, ?) RETURNING *",
+                    "reasoning, strength, access_count, created_at, collection_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, 0, ?, ?) RETURNING *",
                     (
                         _new_id(), tx.workspace_id, content, entity_type,
                         kwargs.get("canonical_name"),
@@ -207,6 +274,7 @@ def insert_resolved_node(content: str, entity_type: str, **kwargs) -> dict:
                         kwargs.get("decided_at"),
                         kwargs.get("reasoning"),
                         _now(),
+                        db.current_collection(),
                     ),
                 ),
                 f"Insert of node '{content}'",
@@ -282,9 +350,10 @@ def insert_edge(
         edge = _first(
             tx.query(
                 "INSERT INTO edges (id, workspace_id, from_id, to_id, relationship, weight, fact_text, "
-                "valid_at, invalid_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+                "valid_at, invalid_at, created_at, collection_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "RETURNING *",
                 (_new_id(), tx.workspace_id, from_id, to_id, relationship, weight, fact_text, valid_at,
-                 invalid_at, _now()),
+                 invalid_at, _now(), db.current_collection()),
             ),
             f"Insert of edge from '{from_id}' to '{to_id}'",
         )
@@ -293,26 +362,30 @@ def insert_edge(
 
 
 def get_all_edges() -> list[dict]:
-    """Return every edge."""
+    """Every edge (fact) the current request may read."""
+    extra, params = _readable("collection_id")
     with db.transaction() as tx:
-        return tx.query("SELECT * FROM edges WHERE workspace_id = ?", (tx.workspace_id,))
+        return tx.query(f"SELECT * FROM edges WHERE workspace_id = ?{extra}", [tx.workspace_id, *params])
 
 
 def get_active_edges(from_id: str, relationship: str) -> list[dict]:
-    """Edges from *from_id* with *relationship* that have not been invalidated."""
+    """Readable edges from *from_id* with *relationship* that have not been invalidated."""
+    extra, params = _readable("collection_id")
     with db.transaction() as tx:
         return tx.query(
             "SELECT * FROM edges WHERE workspace_id = ? AND from_id = ? AND relationship = ? "
-            "AND invalid_at IS NULL",
-            (tx.workspace_id, from_id, relationship),
+            f"AND invalid_at IS NULL{extra}",
+            [tx.workspace_id, from_id, relationship, *params],
         )
 
 
 def _update_edge(edge_id: str, column: str, value, action: str, reason: str | None) -> None:
     if not _is_uuid(edge_id):
         return
+    extra, params = _readable("collection_id")
     with db.transaction() as tx:
-        before = tx.one("SELECT * FROM edges WHERE workspace_id = ? AND id = ?", (tx.workspace_id, edge_id))
+        before = tx.one(f"SELECT * FROM edges WHERE workspace_id = ? AND id = ?{extra}",
+                        [tx.workspace_id, edge_id, *params])
         if before is None:
             return
         after = _first(
@@ -353,12 +426,17 @@ def _cosine_similarity(vec1: list[float], vec2: list[float]) -> float:
 
 
 def get_similar_candidates(
-    mention_embedding: list[float], threshold: float = 0.75, k: int = 5, model: str | None = None
+    mention_embedding: list[float], threshold: float = 0.75, k: int = 5, model: str | None = None,
+    visible_only: bool = False,
 ) -> list[dict]:
     """
     The *k* nodes of the current workspace most similar (cosine) to
     *mention_embedding*, at or above *threshold*, best first. Only embeddings
     of the same size and model (or of unknown model) are compared.
+
+    Entities are shared across collections, so entity resolution searches
+    every node; ``visible_only=True`` (the review queue) limits the search to
+    nodes the request may see.
 
     Postgres searches with a pgvector HNSW index; SQLite scans in Python.
     """
@@ -366,9 +444,9 @@ def get_similar_candidates(
         return []
     model = model or EMBEDDING_MODEL
     if db.dialect() == "postgres":
-        return _pg_similar(mention_embedding, threshold, k, model)
+        return _pg_similar(mention_embedding, threshold, k, model, visible_only)
     candidates = []
-    for node in get_all_nodes():
+    for node in get_all_nodes(visible_only=visible_only):
         emb = node.get("embedding")
         if isinstance(emb, str):
             try:
@@ -421,7 +499,8 @@ def _ensure_vector_index(dims: int) -> None:
     _indexed_dims.add(dims)
 
 
-def _pg_similar(mention_embedding: list[float], threshold: float, k: int, model: str) -> list[dict]:
+def _pg_similar(mention_embedding: list[float], threshold: float, k: int, model: str,
+                visible_only: bool = False) -> list[dict]:
     dims = int(len(mention_embedding))
     try:
         _ensure_vector_index(dims)
@@ -431,6 +510,7 @@ def _pg_similar(mention_embedding: list[float], threshold: float, k: int, model:
     # The expression and the dims predicate match the partial index exactly, so it is used.
     expr = f"embedding::{kind[0]}" if kind else "embedding"
     query_type = kind[0] if kind else "vector"
+    extra, extra_params = _visible_nodes() if visible_only else ("", [])
     with db.transaction() as tx:
         if (_pgvector_version or (0,)) >= (0, 8):
             # Keep scanning the index until enough rows of this workspace are found.
@@ -438,9 +518,10 @@ def _pg_similar(mention_embedding: list[float], threshold: float, k: int, model:
         rows = tx.query(
             f"SELECT *, 1 - ({expr} <=> ?::{query_type}) AS _similarity FROM nodes "
             f"WHERE workspace_id = ? AND vector_dims(embedding) = {dims} "
-            f"AND (embedding_model = ? OR embedding_model IS NULL) "
+            f"AND (embedding_model = ? OR embedding_model IS NULL){extra} "
             f"ORDER BY {expr} <=> ?::{query_type} LIMIT ?",
-            (db.vector_param(mention_embedding), tx.workspace_id, model, db.vector_param(mention_embedding), k * 2),
+            (db.vector_param(mention_embedding), tx.workspace_id, model, *extra_params,
+             db.vector_param(mention_embedding), k * 2),
         )
     found = [r for r in rows if r["_similarity"] is not None and r["_similarity"] >= threshold]
     found.sort(key=lambda r: r["_similarity"], reverse=True)
@@ -475,16 +556,18 @@ def _is_uuid(value: str) -> bool:
 
 
 def get_pending_review_nodes() -> list[dict]:
-    """Every node flagged ``pending_review`` by entity resolution."""
+    """Every node flagged ``pending_review`` by entity resolution that the request may see."""
+    extra, params = _visible_nodes()
     with db.transaction() as tx:
         return tx.query(
-            "SELECT * FROM nodes WHERE workspace_id = ? AND pending_review = ?", (tx.workspace_id, True)
+            f"SELECT * FROM nodes WHERE workspace_id = ? AND pending_review = ?{extra}",
+            [tx.workspace_id, True, *params],
         )
 
 
 def clear_pending_review(node_id: str, reason: str | None = None) -> None:
     """Mark a node as reviewed (kept as a separate entity)."""
-    if not _is_uuid(node_id):
+    if not _is_uuid(node_id) or get_node(node_id) is None:
         return
     with db.transaction() as tx:
         rows = tx.query(
@@ -498,9 +581,14 @@ def clear_pending_review(node_id: str, reason: str | None = None) -> None:
 
 
 def delete_node(node_id: str, reason: str | None = None) -> None:
-    """Delete a node and every edge that touches it, in one transaction."""
-    if not _is_uuid(node_id):
+    """
+    Delete a node and every edge that touches it, in one transaction. Refused
+    (ValueError) when the node has facts in collections the request may not read.
+    """
+    if not _is_uuid(node_id) or get_node(node_id) is None:
         return
+    if _hidden_facts([node_id]):
+        raise ValueError("This entity has facts in collections you can't read; ask an admin to delete it.")
     with db.transaction() as tx:
         ws = tx.workspace_id
         node = tx.one("SELECT * FROM nodes WHERE workspace_id = ? AND id = ?", (ws, node_id))
@@ -529,6 +617,11 @@ def merge_nodes(source_id: str, target_id: str, reason: str | None = None) -> No
         raise ValueError(f"Node '{source_id}' does not exist.")
     if not _is_uuid(target_id):
         raise ValueError(f"Node '{target_id}' does not exist.")
+    for node_id in (source_id, target_id):
+        if get_node(node_id) is None:
+            raise ValueError(f"Node '{node_id}' does not exist.")
+    if _hidden_facts([source_id, target_id]):
+        raise ValueError("These entities have facts in collections you can't read; ask an admin to merge them.")
     with db.transaction() as tx:
         ws = tx.workspace_id
         source = tx.one("SELECT * FROM nodes WHERE workspace_id = ? AND id = ?", (ws, source_id))

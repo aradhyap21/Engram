@@ -170,6 +170,7 @@ function initAuth() {
       await api('/auth/workspace', { method: 'POST', json: { workspace_id: e.target.value } });
       await loadAuth();
       await loadGraph();
+      loadCollections();
       loadReview();
       toast(`Switched to ${e.target.selectedOptions[0]?.textContent || 'workspace'}.`);
     } catch (err) {
@@ -653,8 +654,25 @@ function addRecent(title, meta) {
   list.prepend(li);
 }
 
+/* Collections the person may store facts in; the picker shows only when there are some. */
+async function loadCollections() {
+  let list = [];
+  try { list = (await api('/collections')).collections || []; } catch { /* older server or no access */ }
+  const select = $('#store-collection');
+  const chosen = select.value;
+  select.replaceChildren(new Option('Everyone in the workspace', ''),
+    ...list.map((c) => new Option(c.name, c.id)));
+  select.value = list.some((c) => c.id === chosen) ? chosen : '';
+  $('#collection-row').hidden = !list.length;
+}
+
+function chosenCollection() {
+  return $('#store-collection').value || null;
+}
+
 async function storeText(text, label) {
-  const r = await api('/memory', { method: 'POST', json: { text } });
+  const collection = chosenCollection();
+  const r = await api('/memory', { method: 'POST', json: collection ? { text, collection } : { text } });
   const skipped = r.relationships_skipped ? ` · ${r.relationships_skipped} skipped` : '';
   addRecent(label || text, `+${r.nodes_stored} nodes · +${r.edges_stored} edges${skipped}`);
   toast(`Stored ${plural(r.nodes_stored, 'node')} and ${plural(r.edges_stored, 'edge')}.`);
@@ -686,6 +704,7 @@ async function storeFile(file) {
     } else if (/\.(pdf|docx?)$/.test(name)) {
       const form = new FormData();
       form.append('file', file);
+      if (chosenCollection()) form.append('collection', chosenCollection());
       const { job } = await api('/memory/upload', { method: 'POST', form });
       const r = await waitForJob(job, (p) => busyLabel(btn,
         p.total ? `Storing ${file.name}… ${p.done || 0}/${p.total} chunks` : `Storing ${file.name}…`));
@@ -938,6 +957,7 @@ async function boot() {
     return;
   }
   await loadGraph();
+  loadCollections();
   L.progress(80, 'applying forgetting curve');
   await loadReview();
   L.finish('waking the graph', () => cy.resize());

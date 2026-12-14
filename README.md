@@ -208,10 +208,10 @@ Every push to `main` redeploys. Free instances sleep when idle; the first reques
 | `/health` | GET | Liveness probe — returns `{"status": "ok"}` |
 | `/ready` | GET | Readiness probe — 200 when the database answers, 503 when not |
 | `/metrics` | GET | Prometheus metrics: requests by route and status, durations, jobs by status (`ENGRAM_METRICS_TOKEN`) |
-| `/memory` | POST | Store text as graph nodes and edges |
+| `/memory` | POST | Store text as graph nodes and edges: `{"text", "collection"}` (`collection` optional: a name or id; its facts are readable only by its groups) |
 | `/memory/retrieve?query=` | GET | Top-5 paths for a query: paths whose relations match the question first, then by memory strength; replaced facts are marked `superseded` and ranked lower |
 | `/memory/synthesize?query=` | GET | LLM insight from retrieved paths (also returns the paths) |
-| `/memory/upload` | POST | Queue a PDF or Word file (multipart `file`) for storing; answers **202** with `{"job": …}`. Long documents are split into chunks |
+| `/memory/upload` | POST | Queue a PDF or Word file (multipart `file`, optional `collection`) for storing; answers **202** with `{"job": …}`. Long documents are split into chunks |
 | `/jobs/{id}` | GET | A background job's `status` (`queued`, `running`, `succeeded`, `failed`), `progress` (`done` of `total` chunks) and, when done, its `result` (`chunks`, `chunks_failed`, `nodes_stored`, `edges_stored`, `node_ids`) |
 | `/jobs` | GET | The workspace's recent jobs |
 | `/graph` | GET | Every node and edge with current decayed weights, for the UI (read-only) |
@@ -228,6 +228,14 @@ Every push to `main` redeploys. Free instances sleep when idle; the first reques
 | `/workspace/keys/{id}` | DELETE | Revoke a key; `admin` scope |
 | `/workspace/members` | GET, POST | List members / add or change one `{"email", "role"}`; `admin` scope |
 | `/workspace/members/{user_id}` | DELETE | Remove a member; `admin` scope |
+| `/collections` | GET | The collections you may read and store facts in |
+| `/workspace/collections` | GET, POST | List collections (with their groups and fact counts) / create one `{"name"}`; `admin` scope |
+| `/workspace/collections/{id}/groups` | POST | Limit a collection to groups `{"group_ids"}` (an empty list opens it to every member); `admin` scope |
+| `/workspace/collections/{id}` | DELETE | Delete an empty collection; `admin` scope |
+| `/workspace/groups` | GET, POST | List groups with their members / create one `{"name"}`; `admin` scope |
+| `/workspace/groups/{id}` | DELETE | Delete a group; `admin` scope |
+| `/workspace/groups/{id}/members` | POST | Add a workspace member to a group `{"email"}`; `admin` scope |
+| `/workspace/groups/{id}/members/{user_id}` | DELETE | Take someone out of a group; `admin` scope |
 | `/audit?entity_id=&limit=&before=` | GET | The workspace's audit log, newest first: who created, merged, edited, invalidated or deleted what, when and why, with the row before and after |
 | `/rlm/query` | POST | Recursive Language Model query over supplied context ([format](docs/rlm/query-structure.md)) |
 
@@ -275,6 +283,7 @@ python -m tests.integration.run_conflict_detection
 - **Roles**: people are members of a workspace as viewer (read), editor (read, write), admin (also manages keys and members) or owner (also manages owners; a workspace always keeps one). Members are added by e-mail and get access once sign-in links their account.
 - **Administration**: `python -m backend.admin` creates workspaces and keys and sets members from the server (`python -m backend.admin --help`); with an `admin` key the same is available at `/workspace/keys` and `/workspace/members`.
 - **Workspaces**: every memory belongs to a workspace, and every query is limited to one. On PostgreSQL, row-level security enforces that again inside the database (requests run as the `engram_app` role the migrations create; the database user in `DATABASE_URL` needs the `CREATEROLE` privilege once, which Supabase's `postgres` user has). A request works in the workspace of the key it sent.
+- **Collections**: facts can be stored in a collection (for example HR or Sales; choose it in the web UI's store form, or send `collection`). A collection limited to groups is read only by members of those groups; one without groups, and facts stored without a collection, by every member. Admins, owners and workspace API keys read every collection. People and things (entities) are shared across collections, so duplicates are still found, but a person sees an entity only through a fact they may read (or when it was first stored in a collection they may read). Retrieval, the graph, the review queue and the audit log all leave out what a person may not read, and nobody can change or delete facts they cannot see. On PostgreSQL a row-level security policy enforces this again for facts and audit entries.
 - **Audit log**: every create, merge, edit, invalidate and delete is recorded (who, when, why, before and after) in the same transaction as the change; requests can add to it but never change or delete it. Read it at `/audit`.
 - **Database**: only the backend connects to Postgres; the connection string never reaches the browser. On Supabase keep row-level security on so the public REST API (`anon` key) can't read or change your data.
 - **RLM deep query** runs LLM-written Python. It is isolated at the OS level — no secrets in its environment, resource limits and, on Linux, no network — but it is not a hardened sandbox. On Windows only the environment, working-directory, time and output limits apply. Read [docs/rlm/security.md](docs/rlm/security.md), and set `ENGRAM_RLM_ENABLED=0` on any server other people can reach.

@@ -46,6 +46,8 @@ class Principal:
     workspace_id: str
     scopes: frozenset[str] = field(default_factory=frozenset)
     role: str | None = None
+    #: Collections this principal may read; None = every collection.
+    collections: tuple[str, ...] | None = None
 
     def can(self, scope: str) -> bool:
         return scope in self.scopes
@@ -283,8 +285,32 @@ def remove_member(user_id: str, *, by_role: str = "owner") -> bool:
             raise PermissionError("Only an owner can remove an owner.")
         _ensure_an_owner_remains(tx, user_id, None)
         tx.execute("DELETE FROM memberships WHERE workspace_id = ? AND user_id = ?", (tx.workspace_id, user_id))
+        tx.execute("DELETE FROM group_members WHERE workspace_id = ? AND user_id = ?", (tx.workspace_id, user_id))
         memory._audit(tx, "delete", "membership", user_id, before=current)
     return True
+
+
+def user_emails(user_ids: list[str]) -> dict[str, str]:
+    """E-mail address by user id."""
+    ids = list(dict.fromkeys(str(u) for u in user_ids))
+    if not ids:
+        return {}
+    with db.transaction(admin=True) as tx:
+        rows = tx.query(f"SELECT id, email FROM users WHERE id IN ({', '.join('?' for _ in ids)})", ids)
+    return {str(r["id"]): r["email"] for r in rows}
+
+
+def member_id_by_email(email: str) -> str | None:
+    """The user id of the current workspace's member with *email*, or None."""
+    email = (email or "").strip().lower()
+    with db.transaction(admin=True) as tx:
+        user = tx.one("SELECT id FROM users WHERE email = ?", (email,))
+    if user is None:
+        return None
+    with db.transaction() as tx:
+        member = tx.one("SELECT user_id FROM memberships WHERE workspace_id = ? AND user_id = ?",
+                        (tx.workspace_id, user["id"]))
+    return str(user["id"]) if member else None
 
 
 def _ensure_an_owner_remains(tx: db.Tx, user_id: str, new_role: str | None) -> None:

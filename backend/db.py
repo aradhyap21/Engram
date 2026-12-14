@@ -53,6 +53,42 @@ APP_ROLE = "engram_app"
 
 _workspace: ContextVar[str] = ContextVar("engram_workspace", default=DEFAULT_WORKSPACE_ID)
 _actor: ContextVar[str] = ContextVar("engram_actor", default="system")
+#: Collections the current request may read: None = every collection.
+_collections: ContextVar[tuple[str, ...] | None] = ContextVar("engram_collections", default=None)
+#: Collection that facts stored now go into: None = the whole workspace.
+_target_collection: ContextVar[str | None] = ContextVar("engram_target_collection", default=None)
+
+
+def current_collections() -> tuple[str, ...] | None:
+    """Ids of the collections the current request may read, or None for all of them."""
+    return _collections.get()
+
+
+@contextmanager
+def use_collections(collection_ids) -> Iterator[tuple[str, ...] | None]:
+    """Limit reads inside this block to facts in *collection_ids* (None = every collection)."""
+    value = None if collection_ids is None else tuple(str(uuid.UUID(str(c))) for c in collection_ids)
+    token = _collections.set(value)
+    try:
+        yield value
+    finally:
+        _collections.reset(token)
+
+
+def current_collection() -> str | None:
+    """The collection new facts are stored in (None = workspace-wide)."""
+    return _target_collection.get()
+
+
+@contextmanager
+def use_collection(collection_id: str | None) -> Iterator[str | None]:
+    """Store every fact created inside this block in *collection_id*."""
+    value = None if collection_id is None else str(uuid.UUID(str(collection_id)))
+    token = _target_collection.set(value)
+    try:
+        yield value
+    finally:
+        _target_collection.reset(token)
 
 
 def current_actor() -> str:
@@ -306,6 +342,9 @@ def transaction(*, admin: bool = False) -> Iterator[Tx]:
                     if workspace_id is not None:
                         conn.execute(f"SET LOCAL ROLE {APP_ROLE}")
                         conn.execute("SELECT set_config('engram.workspace_id', %s, true)", (workspace_id,))
+                        readable = current_collections()
+                        conn.execute("SELECT set_config('engram.collections', %s, true)",
+                                     ("*" if readable is None else ",".join(readable),))
                     yield Tx(conn, True, workspace_id)
         except psycopg.IntegrityError as exc:
             raise IntegrityError(str(exc)) from exc

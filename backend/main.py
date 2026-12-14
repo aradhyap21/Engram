@@ -17,7 +17,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -33,6 +33,7 @@ load_dotenv()
 
 from . import access
 from . import sso
+from . import collections_
 from . import ai
 from . import db
 from . import memory
@@ -117,7 +118,7 @@ app = FastAPI(title="Engram", version="1.0.0", lifespan=lifespan)
 # ---------------------------------------------------------------------------
 
 _LOCAL_ORIGIN = re.compile(r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$")
-_PROTECTED_PREFIXES = ("/memory", "/graph", "/review", "/rlm", "/audit", "/workspace", "/jobs")
+_PROTECTED_PREFIXES = ("/memory", "/graph", "/review", "/rlm", "/audit", "/workspace", "/jobs", "/collections")
 
 
 def _extra_origins() -> list[str]:
@@ -178,7 +179,8 @@ async def access_control(request, call_next):
     request.state.principal = principal
     # Everything this request reads or changes is in the principal's
     # workspace, and the audit log records the principal as the actor.
-    with db.use_workspace(principal.workspace_id), db.use_actor(principal.actor):
+    with db.use_workspace(principal.workspace_id), db.use_actor(principal.actor), \
+            db.use_collections(principal.collections):
         return await call_next(request)
 
 
@@ -230,6 +232,7 @@ app.include_router(rlm_router, prefix="/rlm")
 
 class MemoryRequest(BaseModel):
     text: str
+    collection: str | None = None  # name or id; facts are readable by that collection's groups only
 
 
 class ReviewDecision(BaseModel):
@@ -517,7 +520,14 @@ def store_memory(request: MemoryRequest):
         )
 
     try:
-        return _ingest_text(request.text)
+        collection_id = collections_.resolve_writable(request.collection)
+    except ValueError as exc:
+        return JSONResponse(status_code=422, content={"error": str(exc)})
+    except RuntimeError as exc:
+        return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
+    try:
+        with db.use_collection(collection_id):
+            return _ingest_text(request.text)
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": f"Entity extraction failed: {exc}"})
     except RuntimeError as exc:
@@ -556,12 +566,18 @@ def _chunk_text(text: str, size: int = CHUNK_SIZE) -> list[str]:
 
 
 @app.post("/memory/upload", status_code=202)
-async def upload_memory(file: UploadFile = File(...)):
+async def upload_memory(file: UploadFile = File(...), collection: str | None = Form(None)):
     """
     Extract text from an uploaded PDF or Word document, split it into chunks
     and queue a background job that stores each chunk as memory. Answers 202
     with the job; poll ``GET /jobs/{id}`` for progress and the result.
     """
+    try:
+        collection_id = await run_in_threadpool(collections_.resolve_writable, collection)
+    except ValueError as exc:
+        return JSONResponse(status_code=422, content={"error": str(exc)})
+    except RuntimeError as exc:
+        return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
     try:
         document = await upload.process_uploaded_document(file)
     except HTTPException as exc:
@@ -573,7 +589,8 @@ async def upload_memory(file: UploadFile = File(...)):
     try:
         job = await run_in_threadpool(
             jobs.enqueue, "ingest_document",
-            {"filename": document.get("filename", file.filename), "chunks": chunks},
+            {"filename": document.get("filename", file.filename), "chunks": chunks,
+             "collection_id": collection_id, "readable": _readable_list()},
         )
     except RuntimeError as exc:
         return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
@@ -587,6 +604,19 @@ def _run_ingest_job(job: dict, report) -> dict:
     the document. Progress is saved after every chunk, and a retry resumes
     after the last finished one.
     """
+    payload = job["payload"]
+    # The job reads and writes as the person who queued it: the same
+    # collections are readable, and facts go into the collection they chose.
+    with db.use_collections(payload.get("readable")), db.use_collection(payload.get("collection_id")):
+        return _ingest_chunks(job, report)
+
+
+def _readable_list() -> list[str] | None:
+    readable = db.current_collections()
+    return None if readable is None else list(readable)
+
+
+def _ingest_chunks(job: dict, report) -> dict:
     chunks: list[str] = job["payload"]["chunks"]
     progress = {"total": len(chunks), "done": 0, "failed": 0, "nodes_stored": 0, "edges_stored": 0,
                 "relationships_skipped": 0, "node_ids": [], **(job.get("progress") or {})}
@@ -827,7 +857,7 @@ def _review_candidates(node: dict) -> list[dict]:
             embedding = None
     if not embedding:
         return []
-    similar = memory.get_similar_candidates(embedding, threshold=0.5, k=5)
+    similar = memory.get_similar_candidates(embedding, threshold=0.5, k=5, visible_only=True)
     return [
         {
             "id": c["id"],
@@ -941,7 +971,8 @@ def _db_call(fn, *args, **kwargs):
 def whoami(request: Request):
     """The workspace this key works in and what it may do."""
     p = request.state.principal
-    return {"workspace_id": p.workspace_id, "actor": p.actor, "scopes": sorted(p.scopes), "role": p.role}
+    return {"workspace_id": p.workspace_id, "actor": p.actor, "scopes": sorted(p.scopes), "role": p.role,
+            "collections": None if p.collections is None else list(p.collections)}
 
 
 @app.get("/workspace/keys")
@@ -985,6 +1016,81 @@ def remove_member(user_id: str, request: Request):
     if not _db_call(access.remove_member, user_id, by_role=request.state.principal.role or "admin"):
         raise HTTPException(status_code=404, detail=f"'{user_id}' is not a member of this workspace.")
     return {"status": "removed", "user_id": user_id}
+
+
+# ---------------------------------------------------------------------------
+# Collections and groups — see backend/collections_.py
+# ---------------------------------------------------------------------------
+
+
+class NewName(BaseModel):
+    name: str
+
+
+class CollectionGroups(BaseModel):
+    group_ids: list[str]
+
+
+class GroupMember(BaseModel):
+    email: str
+
+
+@app.get("/collections")
+def readable_collections():
+    """The collections you may read and store facts in (for the store and upload forms)."""
+    return {"collections": _db_call(collections_.readable_collections)}
+
+
+@app.get("/workspace/collections")
+def list_collections():
+    return {"collections": _db_call(collections_.list_collections)}
+
+
+@app.post("/workspace/collections", status_code=201)
+def create_collection(body: NewName):
+    return _db_call(collections_.create_collection, body.name)
+
+
+@app.post("/workspace/collections/{collection_id}/groups")
+def set_collection_groups(collection_id: str, body: CollectionGroups):
+    """Limit a collection to these groups; an empty list opens it to every member."""
+    return _db_call(collections_.set_collection_groups, collection_id, body.group_ids)
+
+
+@app.delete("/workspace/collections/{collection_id}")
+def delete_collection(collection_id: str):
+    if not _db_call(collections_.delete_collection, collection_id):
+        raise HTTPException(status_code=404, detail=f"No collection '{collection_id}' in this workspace.")
+    return {"status": "deleted", "id": collection_id}
+
+
+@app.get("/workspace/groups")
+def list_groups():
+    return {"groups": _db_call(collections_.list_groups)}
+
+
+@app.post("/workspace/groups", status_code=201)
+def create_group(body: NewName):
+    return _db_call(collections_.create_group, body.name)
+
+
+@app.delete("/workspace/groups/{group_id}")
+def delete_group(group_id: str):
+    if not _db_call(collections_.delete_group, group_id):
+        raise HTTPException(status_code=404, detail=f"No group '{group_id}' in this workspace.")
+    return {"status": "deleted", "id": group_id}
+
+
+@app.post("/workspace/groups/{group_id}/members")
+def add_group_member(group_id: str, body: GroupMember):
+    return _db_call(collections_.add_group_member, group_id, body.email)
+
+
+@app.delete("/workspace/groups/{group_id}/members/{user_id}")
+def remove_group_member(group_id: str, user_id: str):
+    if not _db_call(collections_.remove_group_member, group_id, user_id):
+        raise HTTPException(status_code=404, detail=f"'{user_id}' is not in group '{group_id}'.")
+    return {"status": "removed", "group_id": group_id, "user_id": user_id}
 
 
 # ---------------------------------------------------------------------------
