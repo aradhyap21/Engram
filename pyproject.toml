@@ -27,6 +27,7 @@ dependencies = [
     "fastapi>=0.110.0",
     "uvicorn[standard]>=0.29.0",
     "psycopg[binary,pool]>=3.1",
+    "prometheus-client>=0.20",
     "openai>=1.0.0",
     "python-dotenv>=1.0.0",
     "pydantic>=2.0",

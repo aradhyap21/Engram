@@ -75,3 +75,27 @@ jobs:
 
       - name: Check frontend JavaScript syntax
         run: for f in frontend/*.js; do node --check "$f"; done
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: docker build -t engram:ci .
+
+      # Start the image against Postgres with pgvector, as docker-compose.yml
+      # does, and wait until it reports ready (migrations applied).
+      - name: Smoke test
+        run: |
+          docker network create engram
+          docker run -d --name db --network engram -e POSTGRES_PASSWORD=engram pgvector/pgvector:pg16
+          for i in $(seq 1 30); do docker exec db pg_isready -U postgres && break; sleep 2; done
+          docker run -d --name api --network engram -p 8000:8000 -e NVIDIA_API_KEY=ci \
+            -e DATABASE_URL=postgresql://postgres:engram@db:5432/postgres engram:ci
+          for i in $(seq 1 30); do curl -fs localhost:8000/ready && break; sleep 2; done
+          curl -fs localhost:8000/ready | grep -q '"database":"postgres"'
+          curl -fs localhost:8000/graph
+          docker logs api

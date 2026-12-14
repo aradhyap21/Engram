@@ -69,9 +69,11 @@ Engram/
 │   ├── architecture.md          # Design & module reference
 │   ├── media/                   # Narrated overview video (MP4) and its GIF preview
 │   └── rlm/                     # RLM query format & security notes
-├── .github/workflows/ci.yml     # CI: tests on Python 3.10/3.12/3.13 + lint
+├── .github/workflows/ci.yml     # CI: tests on Python 3.10/3.12/3.13 (SQLite + Postgres), lint, Docker
 ├── .env.example                 # Environment variable template
 ├── pyproject.toml               # Package metadata & tool config
+├── Dockerfile                   # API + web UI image
+├── docker-compose.yml           # Image + Postgres (pgvector)
 ├── render.yaml                  # Render deployment blueprint
 ├── LICENSE
 └── README.md
@@ -170,6 +172,17 @@ Open `http://localhost:8000` while the API is running. It is plain HTML, CSS and
 
 A hand-drawn, rotoscoped loader plays while the app connects. The status pill in the top bar shows whether the API is reachable; click it to change the address (default `http://localhost:8000`) or enter an API key.
 
+## Docker
+
+The [`Dockerfile`](Dockerfile) builds one image that runs the API and the web UI, hosted or self-hosted. [`docker-compose.yml`](docker-compose.yml) starts it with its own Postgres (pgvector):
+
+```bash
+cp .env.example .env          # set NVIDIA_API_KEY; set ENGRAM_API_KEY if others can reach it
+docker compose up --build     # http://localhost:8000
+```
+
+To use an existing database instead, run the image alone: `docker run -p 8000:8000 --env-file .env engram`. The image logs one JSON object per line, answers `/health` (alive) and `/ready` (database reachable), and serves Prometheus metrics at `/metrics` (set `ENGRAM_METRICS_TOKEN` and scrape with `Authorization: Bearer <token>`). Behind a TLS proxy, set `FORWARDED_ALLOW_IPS` to the proxy's address.
+
 ## Deploy
 
 [`render.yaml`](render.yaml) deploys Engram to [Render](https://render.com) (free plan) straight from this repository:
@@ -193,6 +206,8 @@ Every push to `main` redeploys. Free instances sleep when idle; the first reques
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/health` | GET | Liveness probe — returns `{"status": "ok"}` |
+| `/ready` | GET | Readiness probe — 200 when the database answers, 503 when not |
+| `/metrics` | GET | Prometheus metrics: requests by route and status, durations, jobs by status (`ENGRAM_METRICS_TOKEN`) |
 | `/memory` | POST | Store text as graph nodes and edges |
 | `/memory/retrieve?query=` | GET | Top-5 paths for a query: paths whose relations match the question first, then by memory strength; replaced facts are marked `superseded` and ranked lower |
 | `/memory/synthesize?query=` | GET | LLM insight from retrieved paths (also returns the paths) |
