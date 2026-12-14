@@ -10,6 +10,10 @@ Every query is limited to the current workspace (``db.current_workspace()``,
 set per request with ``db.use_workspace``). On Postgres, row-level security
 enforces the same limit a second time inside the database.
 
+Every create, merge, edit, invalidate and delete also writes an audit_log
+row (who: ``db.current_actor()``, when, why, before and after) in the same
+transaction. Reinforcing a node on recall is not audited: it is not an edit.
+
 Failures are raised as ``RuntimeError`` (``db.DatabaseError``), which the API
 maps to 503; invalid input is ``ValueError`` (422).
 """
@@ -35,7 +39,7 @@ if not db.database_url() and os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_K
     raise RuntimeError(
         "SUPABASE_URL is set but DATABASE_URL is not. Engram now connects to "
         "Postgres directly: set DATABASE_URL to your Supabase connection string "
-        "(Project Settings -> Database -> Connection string). To use the local "
+        "(Connect -> Session pooler). To use the local "
         "SQLite database instead, remove SUPABASE_URL and SUPABASE_KEY."
     )
 
@@ -52,6 +56,50 @@ def _first(rows: list[dict], what: str) -> dict:
     if not rows:
         raise db.DatabaseError(f"{what} returned no data.")
     return rows[0]
+
+
+# ---------------------------------------------------------------------------
+# Audit log
+# ---------------------------------------------------------------------------
+
+#: Actions recorded in audit_log.action.
+AUDIT_ACTIONS = ("create", "update", "merge", "invalidate", "delete")
+
+
+def _snapshot(row: dict | None) -> dict | None:
+    """A row as stored in the audit log (embeddings left out: large, and not a fact)."""
+    if row is None:
+        return None
+    return {k: v for k, v in row.items() if k not in ("embedding", "_similarity")}
+
+
+def _audit(tx: db.Tx, action: str, entity_type: str, entity_id: str | None,
+           before: dict | None = None, after: dict | None = None, reason: str | None = None) -> None:
+    tx.execute(
+        "INSERT INTO audit_log (id, workspace_id, at, actor, action, entity_type, entity_id, before, after, reason) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (_new_id(), tx.workspace_id, _now(), db.current_actor(), action, entity_type, entity_id,
+         db.json_param(_snapshot(before)), db.json_param(_snapshot(after)), reason),
+    )
+
+
+def get_audit_log(entity_id: str | None = None, limit: int = 100, before: str | None = None) -> list[dict]:
+    """The workspace's audit entries, newest first; optionally for one node or edge, or older than *before*."""
+    limit = max(1, min(int(limit), 1000))
+    sql, params = "SELECT * FROM audit_log WHERE workspace_id = ?", []
+    with db.transaction() as tx:
+        params.append(tx.workspace_id)
+        if entity_id is not None:
+            if not _is_uuid(entity_id):
+                return []
+            sql += " AND entity_id = ?"
+            params.append(entity_id)
+        if before:
+            sql += " AND at < ?"
+            params.append(before)
+        sql += " ORDER BY at DESC, id LIMIT ?"
+        params.append(limit)
+        return tx.query(sql, params)
 
 
 # ---------------------------------------------------------------------------
@@ -78,7 +126,7 @@ def upsert_node(content: str, entity_type: str) -> dict:
         )
         if existing:
             return existing
-        return _first(
+        node = _first(
             tx.query(
                 "INSERT INTO nodes (id, workspace_id, content, entity_type, strength, access_count, aliases, "
                 "created_at) VALUES (?, ?, ?, ?, 1.0, 0, ?, ?) RETURNING *",
@@ -86,6 +134,8 @@ def upsert_node(content: str, entity_type: str) -> dict:
             ),
             f"Insert of node '{content}'",
         )
+        _audit(tx, "create", "node", node["id"], after=node)
+        return node
 
 
 def get_all_nodes() -> list[dict]:
@@ -127,7 +177,7 @@ def insert_resolved_node(content: str, entity_type: str, **kwargs) -> dict:
     """
     try:
         with db.transaction() as tx:
-            return _first(
+            node = _first(
                 tx.query(
                     "INSERT INTO nodes (id, workspace_id, content, entity_type, canonical_name, aliases, "
                     "embedding, pending_review, source_mention, model_used, decided_at, reasoning, "
@@ -148,6 +198,8 @@ def insert_resolved_node(content: str, entity_type: str, **kwargs) -> dict:
                 ),
                 f"Insert of node '{content}'",
             )
+            _audit(tx, "create", "node", node["id"], after=node, reason=kwargs.get("reasoning"))
+            return node
     except db.IntegrityError:
         with db.transaction() as tx:
             existing = tx.one(
@@ -158,7 +210,8 @@ def insert_resolved_node(content: str, entity_type: str, **kwargs) -> dict:
         return existing
 
 
-def _merge_aliases(tx: db.Tx, node_id: str, new_aliases: list[str]) -> None:
+def _merge_aliases(tx: db.Tx, node_id: str, new_aliases: list[str], reason: str | None = None,
+                   audit: bool = True) -> None:
     # FOR UPDATE holds the row until commit, so concurrent alias updates queue
     # instead of overwriting each other (SQLite serialises write transactions).
     lock = " FOR UPDATE" if db.dialect() == "postgres" else ""
@@ -167,18 +220,23 @@ def _merge_aliases(tx: db.Tx, node_id: str, new_aliases: list[str]) -> None:
         return
     current = _parse_aliases(row.get("aliases"))
     combined = list(dict.fromkeys([*current, *(str(a) for a in new_aliases)]))
+    if combined == current:
+        return
     tx.execute(
         "UPDATE nodes SET aliases = ? WHERE workspace_id = ? AND id = ?",
         (db.json_param(combined), tx.workspace_id, node_id),
     )
+    if audit:
+        _audit(tx, "update", "node", node_id, before={"aliases": current}, after={"aliases": combined},
+               reason=reason)
 
 
-def update_node_aliases(node_id: str, new_aliases: list[str]) -> None:
+def update_node_aliases(node_id: str, new_aliases: list[str], reason: str | None = None) -> None:
     """Add *new_aliases* to a node's aliases (duplicates are dropped)."""
     if not _is_uuid(node_id):
         return
     with db.transaction() as tx:
-        _merge_aliases(tx, node_id, new_aliases)
+        _merge_aliases(tx, node_id, new_aliases, reason)
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +266,7 @@ def insert_edge(
         ) if _is_uuid(from_id) and _is_uuid(to_id) else []
         if len(found) != 2:
             raise ValueError(f"Edge endpoints '{from_id}' and '{to_id}' must both be nodes of this workspace.")
-        return _first(
+        edge = _first(
             tx.query(
                 "INSERT INTO edges (id, workspace_id, from_id, to_id, relationship, weight, fact_text, "
                 "valid_at, invalid_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
@@ -217,6 +275,8 @@ def insert_edge(
             ),
             f"Insert of edge from '{from_id}' to '{to_id}'",
         )
+        _audit(tx, "create", "edge", edge["id"], after=edge)
+        return edge
 
 
 def get_all_edges() -> list[dict]:
@@ -235,28 +295,34 @@ def get_active_edges(from_id: str, relationship: str) -> list[dict]:
         )
 
 
-def update_edge_weight(edge_id: str, new_weight: float) -> None:
+def _update_edge(edge_id: str, column: str, value, action: str, reason: str | None) -> None:
+    if not _is_uuid(edge_id):
+        return
     with db.transaction() as tx:
-        tx.execute(
-            "UPDATE edges SET weight = ? WHERE workspace_id = ? AND id = ?", (new_weight, tx.workspace_id, edge_id)
+        before = tx.one("SELECT * FROM edges WHERE workspace_id = ? AND id = ?", (tx.workspace_id, edge_id))
+        if before is None:
+            return
+        after = _first(
+            tx.query(
+                f"UPDATE edges SET {column} = ? WHERE workspace_id = ? AND id = ? RETURNING *",
+                (value, tx.workspace_id, edge_id),
+            ),
+            f"Update of edge '{edge_id}'",
         )
+        _audit(tx, action, "edge", edge_id, before=before, after=after, reason=reason)
 
 
-def update_edge_invalid_at(edge_id: str, invalid_at: str) -> None:
+def update_edge_weight(edge_id: str, new_weight: float, reason: str | None = None) -> None:
+    _update_edge(edge_id, "weight", new_weight, "update", reason)
+
+
+def update_edge_invalid_at(edge_id: str, invalid_at: str, reason: str | None = None) -> None:
     """Mark an edge as contradicted / expired."""
-    with db.transaction() as tx:
-        tx.execute(
-            "UPDATE edges SET invalid_at = ? WHERE workspace_id = ? AND id = ?",
-            (invalid_at, tx.workspace_id, edge_id),
-        )
+    _update_edge(edge_id, "invalid_at", invalid_at, "invalidate", reason)
 
 
-def update_edge_fact_text(edge_id: str, fact_text: str) -> None:
-    with db.transaction() as tx:
-        tx.execute(
-            "UPDATE edges SET fact_text = ? WHERE workspace_id = ? AND id = ?",
-            (fact_text, tx.workspace_id, edge_id),
-        )
+def update_edge_fact_text(edge_id: str, fact_text: str, reason: str | None = None) -> None:
+    _update_edge(edge_id, "fact_text", fact_text, "update", reason)
 
 
 # ---------------------------------------------------------------------------
@@ -330,30 +396,46 @@ def get_pending_review_nodes() -> list[dict]:
         )
 
 
-def clear_pending_review(node_id: str) -> None:
+def clear_pending_review(node_id: str, reason: str | None = None) -> None:
     """Mark a node as reviewed (kept as a separate entity)."""
+    if not _is_uuid(node_id):
+        return
     with db.transaction() as tx:
-        tx.execute(
-            "UPDATE nodes SET pending_review = ? WHERE workspace_id = ? AND id = ?",
-            (False, tx.workspace_id, node_id),
+        rows = tx.query(
+            "UPDATE nodes SET pending_review = ? WHERE workspace_id = ? AND id = ? AND pending_review = ? "
+            "RETURNING id",
+            (False, tx.workspace_id, node_id, True),
         )
+        if rows:
+            _audit(tx, "update", "node", node_id, before={"pending_review": True},
+                   after={"pending_review": False}, reason=reason)
 
 
-def delete_node(node_id: str) -> None:
+def delete_node(node_id: str, reason: str | None = None) -> None:
     """Delete a node and every edge that touches it, in one transaction."""
     if not _is_uuid(node_id):
         return
     with db.transaction() as tx:
         ws = tx.workspace_id
-        tx.execute("DELETE FROM edges WHERE workspace_id = ? AND (from_id = ? OR to_id = ?)", (ws, node_id, node_id))
+        node = tx.one("SELECT * FROM nodes WHERE workspace_id = ? AND id = ?", (ws, node_id))
+        if node is None:
+            return
+        edges = tx.query(
+            "DELETE FROM edges WHERE workspace_id = ? AND (from_id = ? OR to_id = ?) RETURNING *",
+            (ws, node_id, node_id),
+        )
+        for edge in edges:
+            _audit(tx, "delete", "edge", edge["id"], before=edge, reason=reason or f"node {node_id} deleted")
         tx.execute("DELETE FROM nodes WHERE workspace_id = ? AND id = ?", (ws, node_id))
+        _audit(tx, "delete", "node", node_id, before=node, reason=reason)
 
 
-def merge_nodes(source_id: str, target_id: str) -> None:
+def merge_nodes(source_id: str, target_id: str, reason: str | None = None) -> None:
     """
     Merge *source* into *target* in one transaction: re-point the source's
     edges to the target, record the source's name and aliases as aliases of
     the target, then delete the source. Edges between the two are dropped.
+    The audit log gets one ``merge`` entry with the edges moved and dropped.
     """
     if source_id == target_id:
         raise ValueError("Cannot merge a node into itself.")
@@ -366,17 +448,36 @@ def merge_nodes(source_id: str, target_id: str) -> None:
         source = tx.one("SELECT * FROM nodes WHERE workspace_id = ? AND id = ?", (ws, source_id))
         if source is None:
             raise ValueError(f"Node '{source_id}' does not exist.")
-        if tx.one("SELECT id FROM nodes WHERE workspace_id = ? AND id = ?", (ws, target_id)) is None:
+        target = tx.one("SELECT * FROM nodes WHERE workspace_id = ? AND id = ?", (ws, target_id))
+        if target is None:
             raise ValueError(f"Node '{target_id}' does not exist.")
-        tx.execute(
+        dropped = tx.query(
             "DELETE FROM edges WHERE workspace_id = ? AND "
-            "((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))",
+            "((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)) RETURNING id",
             (ws, source_id, target_id, target_id, source_id),
         )
-        tx.execute("UPDATE edges SET from_id = ? WHERE workspace_id = ? AND from_id = ?", (target_id, ws, source_id))
-        tx.execute("UPDATE edges SET to_id = ? WHERE workspace_id = ? AND to_id = ?", (target_id, ws, source_id))
+        moved = tx.query(
+            "UPDATE edges SET from_id = ? WHERE workspace_id = ? AND from_id = ? RETURNING id",
+            (target_id, ws, source_id),
+        ) + tx.query(
+            "UPDATE edges SET to_id = ? WHERE workspace_id = ? AND to_id = ? RETURNING id",
+            (target_id, ws, source_id),
+        )
         tx.execute("DELETE FROM nodes WHERE workspace_id = ? AND id = ?", (ws, source_id))
-        _merge_aliases(tx, target_id, [source["content"], *_parse_aliases(source.get("aliases"))])
+        aliases = [source["content"], *_parse_aliases(source.get("aliases"))]
+        _merge_aliases(tx, target_id, aliases, audit=False)
+        merged = tx.one("SELECT * FROM nodes WHERE workspace_id = ? AND id = ?", (ws, target_id))
+        _audit(
+            tx, "merge", "node", source_id,
+            before={"source": source, "target": target},
+            after={
+                "merged_into": target_id,
+                "target": merged,
+                "edges_moved": sorted(e["id"] for e in moved),
+                "edges_dropped": sorted(e["id"] for e in dropped),
+            },
+            reason=reason,
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -102,7 +102,7 @@ app = FastAPI(title="Engram", version="1.0.0", lifespan=lifespan)
 # ---------------------------------------------------------------------------
 
 _LOCAL_ORIGIN = re.compile(r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$")
-_PROTECTED_PREFIXES = ("/memory", "/graph", "/review", "/rlm")
+_PROTECTED_PREFIXES = ("/memory", "/graph", "/review", "/rlm", "/audit")
 
 
 def _extra_origins() -> list[str]:
@@ -139,7 +139,10 @@ async def access_control(request, call_next):
             status_code=401,
             content={"error": "Missing or invalid API key. Send it in the X-API-Key header."},
         )
-    return await call_next(request)
+    # Changes made by this request are recorded in the audit log as "api"
+    # until sign-in and per-workspace API keys identify who made them.
+    with db.use_actor("api"):
+        return await call_next(request)
 
 
 # Added after the access-control middleware so it runs first (outermost).
@@ -165,6 +168,7 @@ class MemoryRequest(BaseModel):
 class ReviewDecision(BaseModel):
     action: Literal["keep", "merge", "delete"]
     target_id: str | None = None
+    reason: str | None = None  # recorded in the audit log
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +254,8 @@ def _resolve_entity(name: str, entity_type: str, context: str) -> dict:
         if target is None:
             target = memory.get_node(res.merge_target_id)
         if target is not None:
-            memory.update_node_aliases(target["id"], [name, *res.aliases_to_add])
+            memory.update_node_aliases(target["id"], [name, *res.aliases_to_add],
+                                       reason=f"entity resolution: MERGE. {res.reasoning}")
             return target
         logger.warning("Resolution merged %r into unknown node %s; flagged for review",
                        name, res.merge_target_id)
@@ -343,7 +348,8 @@ def _insert_relationships(
         invalid_new_at = None
         for conflict in conflicts:
             if conflict.action == "INVALIDATE_EXISTING":
-                memory.update_edge_invalid_at(conflict.existing_edge_id, conflict.invalid_at)
+                memory.update_edge_invalid_at(conflict.existing_edge_id, conflict.invalid_at,
+                                              reason=conflict.reasoning)
                 insert_new = True
             elif conflict.action == "INVALIDATE_NEW":
                 insert_new, invalid_new_at = True, conflict.invalid_at
@@ -353,7 +359,8 @@ def _insert_relationships(
                 existing = next((e for e in active_edges if e["id"] == conflict.existing_edge_id), None)
                 if existing:
                     memory.update_edge_fact_text(
-                        conflict.existing_edge_id, f"{existing.get('fact_text', '')} | {context}"
+                        conflict.existing_edge_id, f"{existing.get('fact_text', '')} | {context}",
+                        reason=conflict.reasoning,
                     )
 
         if insert_new:
@@ -733,14 +740,15 @@ def decide_review(node_id: str, decision: ReviewDecision):
     try:
         if memory.get_node(node_id) is None:
             return JSONResponse(status_code=404, content={"error": f"Node '{node_id}' not found."})
+        reason = decision.reason or f"review: {decision.action}"
         if decision.action == "keep":
-            memory.clear_pending_review(node_id)
+            memory.clear_pending_review(node_id, reason=reason)
         elif decision.action == "merge":
             if not decision.target_id:
                 return JSONResponse(status_code=422, content={"error": "'target_id' is required to merge."})
-            memory.merge_nodes(node_id, decision.target_id)
+            memory.merge_nodes(node_id, decision.target_id, reason=reason)
         else:
-            memory.delete_node(node_id)
+            memory.delete_node(node_id, reason=reason)
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
     except RuntimeError as exc:
@@ -748,6 +756,27 @@ def decide_review(node_id: str, decision: ReviewDecision):
     except Exception as exc:
         return JSONResponse(status_code=500, content={"error": f"Unexpected error: {exc}"})
     return {"status": "ok", "action": decision.action, "node_id": node_id}
+
+
+# ---------------------------------------------------------------------------
+# Audit log
+# ---------------------------------------------------------------------------
+
+
+@app.get("/audit")
+def list_audit(entity_id: str | None = None, limit: int = 100, before: str | None = None):
+    """
+    The workspace's audit log, newest first: who changed what, when and why,
+    with the row before and after. ``entity_id`` limits it to one node or
+    edge; ``before`` (an ``at`` value) pages back through older entries.
+    """
+    try:
+        entries = memory.get_audit_log(entity_id=entity_id, limit=limit, before=before)
+    except RuntimeError as exc:
+        return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"error": f"Unexpected error: {exc}"})
+    return {"entries": entries}
 
 
 # ---------------------------------------------------------------------------
