@@ -38,7 +38,7 @@ from datetime import date, datetime
 from typing import Any
 
 #: Columns stored as JSON (jsonb on Postgres, TEXT on SQLite).
-JSON_COLUMNS = frozenset({"aliases", "embedding", "before", "after"})
+JSON_COLUMNS = frozenset({"aliases", "embedding", "before", "after", "scopes"})
 #: Columns stored as booleans (boolean on Postgres, INTEGER on SQLite).
 BOOL_COLUMNS = frozenset({"pending_review"})
 
