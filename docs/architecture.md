@@ -209,6 +209,20 @@ The tables are defined by the migrations in
 [`backend/migrations/postgres`](../backend/migrations/postgres) and
 [`backend/migrations/sqlite`](../backend/migrations/sqlite).
 
+### Operations (`observability.py`, Docker)
+- Logs: `ENGRAM_LOG_FORMAT=json` (the image's default) writes one JSON object
+  per line; every request is logged once on `engram.http` with request id
+  (`X-Request-ID`, echoed or generated), method, route template, status,
+  duration, workspace and actor.
+- `GET /health` is liveness; `GET /ready` checks the database (503 if down).
+- `GET /metrics` (Prometheus): `engram_http_requests_total` and
+  `engram_http_request_duration_seconds` by route template, `engram_jobs` by
+  status. Needs `ENGRAM_METRICS_TOKEN` as a Bearer token, or answers only
+  while `ENGRAM_API_KEY` is unset.
+- `Dockerfile` (python:3.12-slim, non-root, healthcheck) and
+  `docker-compose.yml` (image + `pgvector/pgvector:pg16`). CI builds the image
+  and starts it against Postgres until `/ready` passes.
+
 ### Background jobs (`jobs.py`)
 - The `jobs` table (migration 0007) is the queue. `POST /memory/upload`
   extracts the text and chunks it in the request, then queues an

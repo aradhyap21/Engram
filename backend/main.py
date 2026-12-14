@@ -17,7 +17,7 @@ from typing import Literal
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from dotenv import load_dotenv
@@ -33,6 +33,7 @@ from . import ai
 from . import db
 from . import memory
 from . import migrate
+from . import observability
 from . import graph
 from . import jobs
 from . import upload
@@ -45,7 +46,9 @@ import logging
 import json
 from datetime import datetime, timezone
 
+observability.configure_logging()
 logger = logging.getLogger("engram.ingest")
+http_logger = logging.getLogger("engram.http")
 
 RELATION_CLASSIFICATION = {
     "causes": "cumulative",
@@ -175,6 +178,36 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Content-Type", "X-API-Key", "Authorization"],
 )
+
+# Added last, so it runs first: logs and measures every request, including
+# ones the access check refuses.
+@app.middleware("http")
+async def observe(request, call_next):
+    rid = observability.new_request_id(request.headers.get("x-request-id"))
+    token = observability.request_id.set(rid)
+    start = observability.now()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        response.headers["X-Request-ID"] = rid
+        return response
+    finally:
+        elapsed = observability.now() - start
+        route = observability.route_of(request)
+        if route not in ("/metrics", "/health", "/ready", "static"):
+            observability.HTTP_REQUESTS.labels(request.method, route, str(status)).inc()
+            observability.HTTP_DURATION.labels(request.method, route).observe(elapsed)
+            principal = getattr(request.state, "principal", None)
+            http_logger.info(
+                "%s %s %s %.0fms", request.method, request.url.path, status, elapsed * 1000,
+                extra={"method": request.method, "route": route, "status": status,
+                       "duration_ms": round(elapsed * 1000, 1),
+                       "workspace_id": getattr(principal, "workspace_id", None),
+                       "actor": getattr(principal, "actor", None)},
+            )
+        observability.request_id.reset(token)
+
 
 app.include_router(rlm_router, prefix="/rlm")
 
@@ -403,6 +436,31 @@ def _insert_relationships(
 def health_check():
     """Liveness probe. Returns {"status": "ok"}."""
     return {"status": "ok"}
+
+
+@app.get("/ready")
+def readiness():
+    """Readiness probe: 200 when the database answers, 503 when it does not."""
+    try:
+        with db.transaction(admin=True) as tx:
+            tx.query("SELECT 1 AS ok")
+    except RuntimeError as exc:
+        return JSONResponse(status_code=503, content={"status": "unavailable", "error": str(exc)})
+    return {"status": "ready", "database": db.dialect()}
+
+
+@app.get("/metrics")
+def metrics(request: Request):
+    """Prometheus metrics (see backend/observability.py for access)."""
+    if not observability.metrics_allowed(request):
+        return JSONResponse(status_code=401, content={"error": "Send ENGRAM_METRICS_TOKEN as a Bearer token."})
+    try:
+        with db.transaction(admin=True) as tx:
+            counts = {r["status"]: r["n"] for r in tx.query("SELECT status, COUNT(*) AS n FROM jobs GROUP BY status")}
+    except RuntimeError:
+        counts = {}
+    body, content_type = observability.render_metrics(counts)
+    return Response(content=body, media_type=content_type)
 
 
 # ---------------------------------------------------------------------------
