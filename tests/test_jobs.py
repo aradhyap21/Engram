@@ -99,7 +99,7 @@ def test_each_job_runs_once_with_parallel_workers(q):
         t.start()
     for t in threads:
         t.join()
-    assert errors == []
+    assert not errors, "\n".join(map(repr, errors))
     assert sorted(c[0] for c in q) == sorted(ids)
     assert {j["status"] for j in jobs.list_jobs()} == {"succeeded"}
 

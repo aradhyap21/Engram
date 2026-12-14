@@ -156,7 +156,7 @@ def test_concurrent_upgrades_apply_once(database):
         t.start()
     for t in threads:
         t.join()
-    assert errors == []
+    assert not errors, "\n".join(map(repr, errors))
     assert sorted(len(r) for r in results) == [0, 0, 0, len(migrate.available())]
 
 

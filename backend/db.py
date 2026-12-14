@@ -306,6 +306,15 @@ def _sqlite_connect() -> sqlite3.Connection:
     return conn
 
 
+def _sqlite_message(exc: sqlite3.Error) -> str:
+    """SQLite's own text, plus which file and what to do when it is locked."""
+    if "locked" not in str(exc):
+        return str(exc)
+    return (f"SQLite database {sqlite_path()} is locked: another connection held its write lock "
+            "for more than 15 seconds. Stop other processes using this file, or set "
+            "DATABASE_URL to use PostgreSQL for concurrent writers.")
+
+
 def _sqlite_setup(conn: sqlite3.Connection) -> None:
     from . import migrate  # noqa: PLC0415  (migrate imports this module)
 
@@ -359,7 +368,7 @@ def transaction(*, admin: bool = False) -> Iterator[Tx]:
     try:
         conn = _sqlite_connect()
     except sqlite3.Error as exc:
-        raise DatabaseError(str(exc)) from exc
+        raise DatabaseError(_sqlite_message(exc)) from exc
     try:
         conn.execute("BEGIN IMMEDIATE")
         yield Tx(conn, False, workspace_id)
@@ -370,7 +379,7 @@ def transaction(*, admin: bool = False) -> Iterator[Tx]:
     except sqlite3.Error as exc:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
-        raise DatabaseError(str(exc)) from exc
+        raise DatabaseError(_sqlite_message(exc)) from exc
     except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")

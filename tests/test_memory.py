@@ -220,6 +220,14 @@ def test_failed_merge_changes_nothing(m, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def test_locked_sqlite_error_names_the_file_and_the_fix(monkeypatch):
+    import sqlite3
+    monkeypatch.setenv("ENGRAM_SQLITE_PATH", "/data/engram.db")
+    msg = db._sqlite_message(sqlite3.OperationalError("database is locked"))
+    assert "/data/engram.db" in msg and "DATABASE_URL" in msg
+    assert db._sqlite_message(sqlite3.OperationalError("no such table: x")) == "no such table: x"
+
+
 def test_database_errors_are_runtime_errors(m, monkeypatch):
     """Unreachable databases raise RuntimeError, which the API maps to 503."""
     if db.dialect() == "sqlite":
@@ -246,7 +254,7 @@ def test_parallel_inserts_all_land(m):
         t.start()
     for t in threads:
         t.join()
-    assert errors == []
+    assert not errors, "\n".join(map(repr, errors))
     assert len(m.get_all_nodes()) == 20
 
 
@@ -264,7 +272,7 @@ def _in_parallel(fn, n=20):
         t.start()
     for t in threads:
         t.join()
-    assert errors == []
+    assert not errors, "\n".join(map(repr, errors))
 
 
 def test_parallel_reinforcement_loses_no_updates(m):
