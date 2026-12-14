@@ -12,6 +12,7 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from .. import auth
 from .engine import RLMConfig, RLMEngine
 
 router = APIRouter()
@@ -50,6 +51,7 @@ def rlm_enabled() -> bool:
 
 @router.post("/query", response_model=RLMQueryResponse)
 def rlm_query(request: RLMQueryRequest):
+    auth.need("editor")  # each query spends LLM calls
     if not rlm_enabled():
         return JSONResponse(status_code=403, content={"error": "Deep query (RLM) is disabled on this server."})
 

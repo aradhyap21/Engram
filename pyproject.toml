@@ -28,10 +28,12 @@ dependencies = [
     "uvicorn[standard]>=0.29.0",
     "psycopg[binary]>=3.1",
     "psycopg-pool>=3.2",
+    "pyjwt[crypto]>=2.8",
+    "prometheus-client>=0.20",
     "openai>=1.0.0",
     "python-dotenv>=1.0.0",
     "pydantic>=2.0",
-    "pymupdf>=1.23",
+    "pymupdf>=1.24.3",
     "python-docx>=1.0",
     "python-multipart>=0.0.9",
 ]

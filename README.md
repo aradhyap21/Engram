@@ -26,6 +26,10 @@ Engram turns plain text into a structured knowledge graph. An LLM (NVIDIA NIM) e
 - **Time- and question-aware ranking** — a newer fact outranks the one it replaced (`lives_in Seattle (2024)` over `lived_in Boston (2021)`, by `valid_at`), and paths whose relations match the question come first ("Where does … live?" → `lives_in`)
 - **Insight synthesis** — LLM generates non-obvious insights from retrieved paths
 - **Recursive Language Model (RLM)** — answer questions over long context by letting an LLM write code and recurse on slices of the data
+- **Documents in bulk** — upload many PDF, Word, text and Markdown files at once; background workers process them in parallel with live progress, resume after a crash and retry failures
+- **Workspaces, roles and sign-in** — separate memories per team or client, enforced by Postgres row-level security; owner / admin / editor / viewer roles; Supabase Auth sign-in and workspace API keys
+- **Sources, forgetting and retention** — every fact remembers the document it came from; forget a document and its facts go with it; set a retention period and old sources expire
+- **Audit log and operations** — who uploaded, forgot, invited or changed what; JSON logs with request IDs, Prometheus `/metrics`, `/ready`, and a Docker image
 
 ## Architecture
 
@@ -38,7 +42,10 @@ Browser (frontend/)
             ├── conflict_detection.py    temporal conflict detection
             ├── graph.py                 Dijkstra + Ebbinghaus decay
             ├── memory.py                Postgres data layer (db.py pool, migrations/)
-            ├── upload.py                PDF / Word text extraction
+            ├── auth.py / context.py     sign-in, API keys, roles, the current workspace
+            ├── jobs.py                  upload queue, background workers, forget & retention
+            ├── admin_routes.py          workspaces, members, keys, sources, jobs, audit
+            ├── audit.py / ops.py        audit log; logs, request IDs, metrics
             └── rlm/                     Recursive Language Model engine
 ```
 
@@ -58,18 +65,25 @@ Engram/
 │   ├── memory.py                # Data layer (entities, facts, review queue)
 │   ├── db.py                    # Postgres connection pool and query helpers
 │   ├── migrate.py               # Migration runner (`python -m backend.migrate`)
-│   ├── migrations/              # Versioned SQL migrations (schema, pgvector)
-│   ├── upload.py                # Document parsing
+│   ├── migrations/              # Versioned SQL migrations (schema, pgvector, workspaces)
+│   ├── context.py               # Who is acting, in which workspace (contextvars)
+│   ├── auth.py                  # Supabase Auth, API keys, roles
+│   ├── jobs.py                  # Upload queue & workers, text extraction, forget, retention
+│   ├── admin_routes.py          # Workspace, members, API keys, sources, jobs, audit routes
+│   ├── audit.py                 # Audit log
+│   ├── ops.py                   # JSON logging, request IDs, Prometheus metrics
 │   └── rlm/                     # Recursive Language Model engine & routes
 ├── frontend/                    # Web UI (no build step; Cytoscape.js in vendor/)
-├── tests/                       # Unit tests (pytest)
+├── tests/                       # Unit and database tests (pytest)
+│   ├── corpus.py                # Sample corpus with a known graph + deterministic LLM stand-in
 │   └── integration/             # Manual end-to-end scripts (need NVIDIA_API_KEY)
 ├── docs/
 │   ├── architecture.md          # Design & module reference
 │   ├── media/                   # Narrated overview video (MP4) and its GIF preview
 │   └── rlm/                     # RLM query format & security notes
 ├── .github/workflows/ci.yml     # CI: tests (with Postgres) on Python 3.10/3.12/3.13 + lint
-├── docker-compose.yml           # Local Postgres 16 + pgvector
+├── Dockerfile                   # API + UI + workers image
+├── docker-compose.yml           # Engram + Postgres 16 / pgvector
 ├── .env.example                 # Environment variable template
 ├── pyproject.toml               # Package metadata & tool config
 ├── render.yaml                  # Render deployment blueprint
@@ -158,17 +172,54 @@ uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
 
 Then open **http://localhost:8000** — the API serves the web UI itself. Interactive API docs are at `http://localhost:8000/docs`.
 
-Use `--host 0.0.0.0` only if other machines need access, and then set `ENGRAM_API_KEY` (see [Security](#security)).
+Use `--host 0.0.0.0` only if other machines need access, and then turn on sign-in or set `ENGRAM_API_KEY` (see [Accounts and access](#accounts-and-access)).
+
+Or run everything in Docker (Postgres included), with `NVIDIA_API_KEY` in `.env`:
+
+```bash
+docker compose up --build
+```
+
+Uploads are processed by background workers inside the API process (`ENGRAM_WORKERS`, default 2). For big backlogs, run more workers as separate processes, on any machine that reaches the database:
+
+```bash
+python -m backend.jobs
+```
+
+### Accounts and access
+
+Every memory lives in a **workspace**; nothing crosses between workspaces (the app filters every query, and Postgres row-level security backs that up). Each person has a role in a workspace:
+
+| Role | Can |
+|---|---|
+| viewer | search, ask, see the graph, sources and jobs |
+| editor | + store text, upload files, decide review items, run deep queries |
+| admin | + forget sources, set retention, invite members, manage API keys, read the audit log |
+| owner | + make other owners |
+
+Ways in, chosen by configuration:
+
+- **Open (local development)** — with no sign-in and no `ENGRAM_API_KEY` configured, anyone who can reach the server is the owner of every workspace.
+- **Supabase Auth sign-in** — set `SUPABASE_URL`, `SUPABASE_ANON_KEY` and `SUPABASE_JWT_SECRET` (Supabase → Project Settings → API). The UI shows a sign-in screen (password or emailed link). The first person to sign in owns the `default` workspace; admins invite others by email in the **Admin** tab. With `ENGRAM_SIGNUP=open`, anyone who signs up gets a workspace of their own instead.
+- **Workspace API keys** — admins create keys in the Admin tab (or `POST /workspace/api-keys`). A key belongs to one workspace with one role, is shown once, and is stored only as a hash. Send it as `X-API-Key: egk_…`.
+- **`ENGRAM_API_KEY`** — one server-wide key that acts as an owner of every workspace (kept from earlier versions; good for scripts and single-user servers).
+
+Pick a workspace with the `X-Workspace` header (slug or id); the UI has a switcher in the top bar.
+
+> In production, connect as a database role **without** superuser or `BYPASSRLS`, so row-level security applies. The per-entity lock that keeps concurrent uploads from creating duplicates uses session advisory locks, so use a direct connection or Supabase's *session* pooler, not a transaction pooler.
 
 ### Web UI
 
 Open `http://localhost:8000` while the API is running. It is plain HTML, CSS and JavaScript with no build step; the graph is drawn with a bundled copy of [Cytoscape.js](https://js.cytoscape.org) (`frontend/vendor/`).
 
 - **Graph workspace** — the whole memory graph, always visible. Brightness shows memory strength, faded edges have decayed, dashed red edges are invalidated facts. Pan, zoom, search and filter by entity type.
-- **Store** — type text or drop a PDF, Word, `.txt` or `.md` file. New memories appear in the graph.
+- **Store** — type text, or drop any number of PDF, Word, `.txt` or `.md` files. Files are queued and processed in the background; each shows a live progress bar, and new memories appear in the graph as they finish.
 - **Ask** — find causal paths (highlighted in the graph) or synthesize an insight. The percentage next to a path is its memory strength.
 - **Deep** — Recursive Language Model query over a long document (turned off on the Render deployment; see below).
 - **Review** — decide on entities that entity resolution flagged: merge, keep separate or delete.
+- **Sources** — every document and text the graph came from, with its status and how many nodes and edges it added. **Forget** removes a source's facts, and the entities nothing else mentions.
+- **Admin** (admins only) — retention period, members and roles, API keys, and the audit log.
+- **Workspace switcher and sign-in** in the top bar, when the server has more than one workspace or uses Supabase Auth.
 - **Node detail** — click a node for its strength, recalls, aliases, connections and forgetting curve.
 
 A hand-drawn, rotoscoped loader plays while the app connects. The status pill in the top bar shows whether the API is reachable; click it to change the address (default `http://localhost:8000`) or enter an API key.
@@ -179,13 +230,13 @@ A hand-drawn, rotoscoped loader plays while the app connects. The status pill in
 
 1. Sign in to Render with GitHub and allow it to access this repository.
 2. **New → Blueprint**, pick the repository and branch `main`.
-3. Render asks for `DATABASE_URL` and `NVIDIA_API_KEY`; paste them from your `.env`. Use the Supabase **Session pooler** connection string: Render has no IPv6.
+3. Render asks for `DATABASE_URL` and `NVIDIA_API_KEY`; paste them from your `.env`. Use the Supabase **Session pooler** connection string: Render has no IPv6. To let people sign in, also fill in the three `SUPABASE_*` values (or leave them empty and use the API key).
 4. When the service is live, copy the generated `ENGRAM_API_KEY` from its **Environment** tab.
 5. Open `https://<your-service>.onrender.com`, click the status pill and paste that key.
 
 The blueprint is set up for a public server:
 
-- `ENGRAM_API_KEY` is **required**: the backend has full access to your database, so without it anyone with the URL could read and change your memories. Without it, only the page, `/health` and the API docs (`/docs`) load; every data route answers 401.
+- `ENGRAM_API_KEY` is **required**: the backend has full access to your database, so without it (or Supabase sign-in) anyone with the URL could read and change your memories. With either set, only the page, `/health`, `/ready`, `/metrics`, `/auth/config` and the API docs (`/docs`) load without credentials; every data route answers 401.
 - `ENGRAM_RLM_ENABLED=0`: the Deep tab runs model-written code, so it is off on any server others can reach ([why](docs/rlm/security.md)).
 - Uvicorn trusts Render's proxy headers, so the UI works over HTTPS.
 
@@ -196,10 +247,23 @@ Every push to `main` redeploys. Free instances sleep when idle; the first reques
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/health` | GET | Liveness probe — returns `{"status": "ok"}` |
+| `/ready` | GET | Readiness probe — checks the database |
+| `/metrics` | GET | Prometheus metrics (requests, latency, jobs) |
 | `/memory` | POST | Store text as graph nodes and edges |
 | `/memory/retrieve?query=` | GET | Top-5 paths for a query: paths whose relations match the question first, then by memory strength; replaced facts are marked `superseded` and ranked lower |
 | `/memory/synthesize?query=` | GET | LLM insight from retrieved paths (also returns the paths) |
-| `/memory/upload` | POST | Store a PDF or Word file (multipart `file`); long documents are split into chunks |
+| `/memory/upload` | POST | Queue one or more files (multipart `files`, or `file`): PDF, Word `.docx`, `.txt`, `.md`. Answers `202` with a job per file; files over `ENGRAM_MAX_UPLOAD_MB` (default 100) or of other types are listed under `rejected` |
+| `/jobs`, `/jobs/{id}` | GET | Upload jobs with status, progress (`progress_done` of `progress_total` chunks) and result |
+| `/jobs/{id}/retry` | POST | Re-run a failed job (editor) |
+| `/sources` | GET | Documents and texts in the workspace, with node and edge counts |
+| `/sources/{id}` | DELETE | Forget a source: its facts, and entities nothing else mentions (admin) |
+| `/me`, `/workspaces` | GET | The caller's role and workspace; the workspaces they can switch to |
+| `/workspaces` | POST | Create a workspace |
+| `/workspace` | PATCH | Rename, or set `retention_days` (admin) |
+| `/workspace/members[/{user_id}]` | GET POST PATCH DELETE | Invite by email, change roles, remove (admin) |
+| `/workspace/api-keys[/{id}]` | GET POST DELETE | Create (the key is returned once) and revoke API keys (admin) |
+| `/retention/run` | POST | Apply the retention period now (admin; it also runs hourly) |
+| `/audit` | GET | Audit log, newest first (admin) |
 | `/graph` | GET | Every node and edge with current decayed weights, for the UI (read-only) |
 | `/review` | GET | Entities flagged `NEEDS_REVIEW`, each with its most similar existing entities |
 | `/review/{id}` | POST | Resolve a review item: `{"action": "keep" \| "merge" \| "delete", "target_id": "…"}` |
@@ -218,6 +282,10 @@ curl "http://localhost:8000/memory/retrieve?query=steam%20engine"
 
 # Synthesize an insight
 curl "http://localhost:8000/memory/synthesize?query=urbanization"
+
+# Upload several documents, then follow a job
+curl -F files=@handbook.pdf -F files=@contracts.docx -F files=@notes.md http://localhost:8000/memory/upload
+curl http://localhost:8000/jobs/<job_id>
 ```
 
 ## Testing
@@ -229,6 +297,8 @@ pytest --cov=backend      # with coverage (requires pytest-cov)
 ```
 
 Unit tests never touch NVIDIA, and no test touches the database in `DATABASE_URL`.
+
+`tests/test_pipeline_corpus.py` runs the whole pipeline on a sample company corpus (a `.txt`, a `.md`, a `.docx` with a table, a PDF and a 120-page PDF), uploaded in one request and ingested by three workers at once, and checks that the graph is exactly the one the documents describe: each entity once, each fact one edge tagged with its document, everything connected, then forget and retention. It replaces the LLM with a deterministic stand-in (`tests/corpus.py`), so it tests the pipeline, not the model. Generate the files to try by hand with `python -m tests.corpus OUT_DIR [PAGES]`.
 
 Database tests run against a **throwaway** Postgres named by `ENGRAM_TEST_DATABASE_URL`: its Engram tables are dropped and re-created for each run. Without it, those tests are skipped.
 
@@ -252,7 +322,9 @@ python -m tests.integration.run_conflict_detection
 ## Security
 
 - **Browser access** is limited to localhost and the API's own address; requests from other websites are refused. Add trusted origins with `ENGRAM_CORS_ORIGINS`.
-- **API key**: set `ENGRAM_API_KEY` to require an `X-API-Key` header on every API route except `/health`. Enter the key in the web UI's connection settings (the status pill).
+- **Sign-in and keys**: see [Accounts and access](#accounts-and-access). Without Supabase Auth or `ENGRAM_API_KEY`, the server is open; only run it that way on your own machine.
+- **Workspaces** are isolated by the app and by Postgres row-level security; API keys are stored as SHA-256 hashes, shown once, and can be revoked.
+- **Audit log**: uploads, forgets, retention runs, review decisions, merges, deletions, member and key changes are recorded with who did them.
 - **Database**: only the backend connects to Postgres, through `DATABASE_URL`. Keep that string out of the frontend and out of git; with Supabase, the browser never needs any Supabase key.
 - **RLM deep query** runs LLM-written Python. It is isolated at the OS level — no secrets in its environment, resource limits and, on Linux, no network — but it is not a hardened sandbox. On Windows only the environment, working-directory, time and output limits apply. Read [docs/rlm/security.md](docs/rlm/security.md), and set `ENGRAM_RLM_ENABLED=0` on any server other people can reach.
 
@@ -264,10 +336,12 @@ Engram is heading from a memory graph towards one memory for a whole company: a 
 
 | Stage | Goal | What it adds |
 |---|---|---|
-| **Today** | Temporal memory graph | Store text, PDFs and Word files; ask, explain and deep-query; review queue; forgetting curve |
+| **Today** | Temporal memory graph for a team | Store text and many PDFs / Word files at once; ask, explain and deep-query; review queue; forgetting curve; workspaces, roles, sign-in, sources, forget, retention, audit |
 | **Next** | Replace RAG | Answers cited from the original documents; graph + vector + keyword search; connectors for email, Google Drive / SharePoint and Slack / Teams; an MCP server so AI agents can read and write company memory |
 | **Then** | AI CRM that updates itself | Contacts, companies and deals kept up to date from emails and meetings; changes reviewed, every fact sourced; import from HubSpot / Salesforce |
-| **Later** | One memory for the whole company | Workspaces, roles and an audit trail; retention and "forget" controls; self-hosted or cloud |
+| **Later** | One memory for the whole company | Collections and per-source permissions inside a workspace; SSO / SCIM; self-hosted or cloud |
+
+Phase 0 (the foundation) is in: Postgres + pgvector, workspaces with row-level security, Supabase sign-in, roles and API keys, a background upload queue for many and very large files, sources with "forget", retention, an audit log, metrics and a Docker image.
 
 ## License
 

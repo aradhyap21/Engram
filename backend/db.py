@@ -88,11 +88,31 @@ def _row(row: dict | None) -> dict | None:
     return None if row is None else {k: _plain(v) for k, v in row.items()}
 
 
+def _scope(conn: psycopg.Connection) -> None:
+    """
+    Tell Postgres which workspace this transaction acts for, so the
+    row-level security policies (migration 0003) apply. set_config(..., true)
+    lasts only for the current transaction, which also keeps it safe behind
+    transaction-mode poolers.
+    """
+    from . import context  # local import: context has no dependencies, db is imported early
+
+    p = context.current()
+    conn.execute(
+        "select set_config('app.workspace_id', %s, true), set_config('app.rls_bypass', %s, true)",
+        (p.workspace_id if p else "", "on" if context.bypassing_rls() else "off"),
+    )
+
+
 @contextmanager
 def connection() -> Iterator[psycopg.Connection]:
-    """A pooled connection; commits on success, rolls back on error."""
+    """
+    A pooled connection in one transaction (scoped to the current workspace);
+    commits on success, rolls back on error.
+    """
     try:
         with pool().connection() as conn:
+            _scope(conn)
             yield conn
     except psycopg.Error as exc:
         raise RuntimeError(f"Database error: {exc}") from exc

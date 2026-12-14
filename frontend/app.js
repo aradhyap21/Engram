@@ -17,6 +17,13 @@ let apiBase = (localStorage.getItem(STORAGE_KEY) ||
   (location.protocol.startsWith('http') ? location.origin : 'http://localhost:8000')
 ).replace(/\/+$/, '');
 let apiKey = localStorage.getItem(KEY_STORAGE_KEY) || '';
+const WS_STORAGE_KEY = 'engram.workspace';
+let workspace = localStorage.getItem(WS_STORAGE_KEY) || '';
+let accessToken = '';   // Supabase sign-in session, when the server uses it
+let supa = null;        // supabase-js client
+let me = null;          // GET /me: role and workspace
+const ROLE_RANK = { viewer: 0, editor: 1, admin: 2, owner: 3 };
+const can = (role) => me && ROLE_RANK[me.role] >= ROLE_RANK[role];
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -33,7 +40,11 @@ class ApiError extends Error {
 }
 
 function authHeaders(extra = {}) {
-  return apiKey ? { ...extra, 'X-API-Key': apiKey } : extra;
+  const h = { ...extra };
+  if (accessToken) h.Authorization = `Bearer ${accessToken}`;
+  else if (apiKey) h['X-API-Key'] = apiKey;
+  if (workspace) h['X-Workspace'] = workspace;
+  return h;
 }
 
 async function api(path, { method = 'GET', json, form } = {}) {
@@ -54,8 +65,13 @@ async function api(path, { method = 'GET', json, form } = {}) {
     if (Array.isArray(data?.detail)) msg = data.detail.map((d) => d.msg).join('; ');
     else if (typeof data?.detail === 'string') msg = data.detail;
     if (res.status === 401) {
-      msg = 'This server needs an API key. Add it in the connection settings.';
-      setTimeout(() => $('#api-pill').click(), 300);
+      if (supa) {
+        msg = 'Please sign in.';
+        setTimeout(openSignIn, 300);
+      } else {
+        msg = 'This server needs an API key. Add it in the connection settings.';
+        setTimeout(() => $('#api-pill').click(), 300);
+      }
     }
     throw new ApiError(msg, false, res.status);
   }
@@ -119,7 +135,7 @@ function initSettings() {
     localStorage.setItem(STORAGE_KEY, apiBase);
     if (apiKey) localStorage.setItem(KEY_STORAGE_KEY, apiKey); else localStorage.removeItem(KEY_STORAGE_KEY);
     toast(`Connecting to ${apiBase}…`);
-    if (await checkHealth()) { await loadGraph(); loadReview(); }
+    if (await checkHealth()) { await loadAccount(); await loadGraph(); loadReview(); }
     else showOverlay('offline');
   });
   setInterval(checkHealth, HEALTH_INTERVAL_MS);
@@ -127,7 +143,8 @@ function initSettings() {
 
 /* ───────────────────────── Tool tabs ───────────────────────── */
 
-const TOOLS = ['store', 'ask', 'deep', 'review'];
+const TOOLS = ['store', 'ask', 'deep', 'review', 'sources', 'admin'];
+const visibleTools = () => TOOLS.filter((t) => !$(`#tab-${t}`).hidden);
 let activeTool = 'store';
 
 function showTool(name) {
@@ -149,6 +166,8 @@ function showTool(name) {
     panel.classList.add('panel-enter');
   }
   if (name === 'review') loadReview();
+  if (name === 'sources') loadSources();
+  if (name === 'admin') loadAdmin();
   if (name !== 'ask') clearHighlight();
 }
 
@@ -216,12 +235,13 @@ function initTabs() {
   document.querySelectorAll('.tool-tab').forEach((tab) => {
     tab.addEventListener('click', () => showTool(tab.dataset.tool));
     tab.addEventListener('keydown', (e) => {
-      const i = TOOLS.indexOf(tab.dataset.tool);
+      const tools = visibleTools();
+      const i = tools.indexOf(tab.dataset.tool);
       let t = null;
-      if (e.key === 'ArrowRight') t = TOOLS[(i + 1) % TOOLS.length];
-      else if (e.key === 'ArrowLeft') t = TOOLS[(i - 1 + TOOLS.length) % TOOLS.length];
-      else if (e.key === 'Home') t = TOOLS[0];
-      else if (e.key === 'End') t = TOOLS[TOOLS.length - 1];
+      if (e.key === 'ArrowRight') t = tools[(i + 1) % tools.length];
+      else if (e.key === 'ArrowLeft') t = tools[(i - 1 + tools.length) % tools.length];
+      else if (e.key === 'Home') t = tools[0];
+      else if (e.key === 'End') t = tools[tools.length - 1];
       if (t) {
         e.preventDefault();
         showTool(t);
@@ -581,27 +601,79 @@ async function storeText(text, label) {
   await loadGraph({ focusIds: r.node_ids || [] });
 }
 
-async function storeFile(file) {
+/* Uploads are queued on the server and processed by background workers;
+   each file gets a row in "Recent" with a live progress bar. */
+const SUPPORTED_FILES = /\.(pdf|docx|txt|md|markdown|csv|json|log)$/i;
+const watching = new Map(); // job id -> list item
+
+function jobRow(filename) {
+  const list = $('#recent');
+  list.querySelector('.muted')?.remove();
+  const li = document.createElement('li');
+  li.className = 'recent-item job';
+  li.innerHTML = `<p title="${esc(filename)}">${esc(filename)}</p>
+    <div class="progress" aria-hidden="true"><i style="width:0%"></i></div>
+    <div class="meta">queued</div>`;
+  list.prepend(li);
+  return li;
+}
+
+function renderJob(li, job) {
+  const pct = job.progress_total ? Math.round((100 * job.progress_done) / job.progress_total) : 0;
+  li.querySelector('.progress i').style.width = `${job.status === 'succeeded' ? 100 : pct}%`;
+  li.dataset.status = job.status;
+  const r = job.result || {};
+  let meta;
+  if (job.status === 'succeeded') {
+    meta = `${plural(r.chunks || 0, 'chunk')} · +${r.nodes_created ?? r.nodes_stored ?? 0} new nodes · +${r.edges_stored || 0} edges`
+      + (r.chunks_failed ? ` · ${r.chunks_failed} chunks failed` : '');
+  } else if (job.status === 'failed') {
+    meta = `failed: ${job.error || 'unknown error'}`;
+  } else if (job.status === 'running') {
+    meta = job.progress_total ? `chunk ${job.progress_done} of ${job.progress_total}` : 'reading…';
+  } else {
+    meta = job.attempts ? `retrying (attempt ${job.attempts + 1})` : 'queued';
+  }
+  li.querySelector('.meta').textContent = meta;
+}
+
+let pollTimer = null;
+async function pollJobs() {
+  pollTimer = null;
+  let finished = 0;
+  await Promise.all([...watching].map(async ([id, li]) => {
+    try {
+      const job = await api(`/jobs/${id}`);
+      renderJob(li, job);
+      if (job.status === 'succeeded' || job.status === 'failed') {
+        watching.delete(id);
+        finished += 1;
+        if (job.status === 'succeeded') toast(`${job.filename}: +${job.result?.nodes_created ?? 0} new nodes, +${job.result?.edges_stored || 0} edges.`);
+        else toast(`${job.filename} failed: ${job.error}`, 'error');
+      }
+    } catch { /* keep polling; a transient error */ }
+  }));
+  if (finished) { await loadGraph(); if (activeTool === 'sources') loadSources(); }
+  if (watching.size) pollTimer = setTimeout(pollJobs, 1500);
+}
+
+async function storeFiles(fileList) {
+  const files = [...fileList];
+  if (!files.length) return;
+  const bad = files.filter((f) => !SUPPORTED_FILES.test(f.name));
+  bad.forEach((f) => toast(`${f.name}: use PDF, Word (.docx), .txt or .md.`, 'error'));
+  const ok = files.filter((f) => SUPPORTED_FILES.test(f.name));
+  if (!ok.length) return;
   const btn = $('#store-submit');
-  const name = file.name.toLowerCase();
-  busy(btn, true, `Reading ${file.name}…`);
+  busy(btn, true, `Uploading ${plural(ok.length, 'file')}…`);
   try {
-    if (/\.(txt|md)$/.test(name)) {
-      const text = (await file.text()).trim();
-      if (!text) throw new ApiError('That file is empty.');
-      await storeText(text, file.name);
-    } else if (/\.(pdf|docx?)$/.test(name)) {
-      const form = new FormData();
-      form.append('file', file);
-      const r = await api('/memory/upload', { method: 'POST', form });
-      const failed = (r.chunks_failed ? ` · ${r.chunks_failed} chunks failed` : '')
-        + (r.relationships_skipped ? ` · ${r.relationships_skipped} links skipped` : '');
-      addRecent(file.name, `${plural(r.chunks, 'chunk')} · +${r.nodes_stored} nodes · +${r.edges_stored} edges${failed}`);
-      toast(`Stored ${file.name}: ${plural(r.nodes_stored, 'node')} from ${plural(r.chunks, 'chunk')}.`);
-      await loadGraph({ focusIds: r.node_ids || [] });
-    } else {
-      throw new ApiError('Use a PDF, Word (.docx), .txt or .md file.');
-    }
+    const form = new FormData();
+    ok.forEach((f) => form.append('files', f));
+    const r = await api('/memory/upload', { method: 'POST', form });
+    (r.rejected || []).forEach((x) => toast(`${x.filename}: ${x.error}`, 'error'));
+    for (const job of r.jobs || []) watching.set(job.job_id, jobRow(job.filename));
+    if (r.jobs?.length) toast(`Queued ${plural(r.jobs.length, 'file')}. They are processed in the background.`);
+    if (!pollTimer && watching.size) pollTimer = setTimeout(pollJobs, 800);
   } catch (err) {
     toast(err.message, 'error');
   } finally {
@@ -629,10 +701,10 @@ function initStore() {
     }
   });
   text.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) form.requestSubmit(); });
-  $('#store-file').addEventListener('change', (e) => { const f = e.target.files?.[0]; if (f) storeFile(f); e.target.value = ''; });
+  $('#store-file').addEventListener('change', (e) => { storeFiles(e.target.files || []); e.target.value = ''; });
   ['dragenter', 'dragover'].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.add('drag'); }));
   ['dragleave', 'drop'].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.remove('drag'); }));
-  zone.addEventListener('drop', (e) => { const f = e.dataTransfer?.files?.[0]; if (f) storeFile(f); });
+  zone.addEventListener('drop', (e) => storeFiles(e.dataTransfer?.files || []));
 }
 
 /* ───────────────────────── Ask ───────────────────────── */
@@ -809,6 +881,217 @@ async function loadReview() {
   });
 }
 
+/* ───────────────────────── Sources ───────────────────────── */
+
+const when = (iso) => (iso ? new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '');
+const kb = (n) => (n == null ? '' : n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+async function loadSources() {
+  const box = $('#sources-list');
+  try {
+    const rows = await api('/sources');
+    if (!rows.length) { box.innerHTML = '<p class="muted small">Nothing stored yet.</p>'; return; }
+    box.innerHTML = rows.map((s) => `
+      <div class="source-card" data-status="${esc(s.status)}">
+        <div class="row between">
+          <strong title="${esc(s.filename)}">${esc(s.filename || 'text')}</strong>
+          <span class="tag">${esc(s.status)}</span>
+        </div>
+        <div class="meta mono small">${esc(s.kind)} · ${kb(s.size_bytes)} · ${s.nodes} nodes · ${s.edges} edges</div>
+        <div class="meta small muted">${esc(when(s.created_at))} · ${esc(s.created_by || '')}</div>
+        ${s.error ? `<div class="small error-text">${esc(s.error)}</div>` : ''}
+        ${can('admin') ? `<button type="button" class="btn ghost sm danger" data-forget="${esc(s.id)}">Forget</button>` : ''}
+      </div>`).join('');
+    box.querySelectorAll('[data-forget]').forEach((b) => b.addEventListener('click', async () => {
+      const card = b.closest('.source-card');
+      const name = card.querySelector('strong').textContent;
+      if (!confirm(`Forget "${name}"? Its facts, and entities nothing else mentions, are deleted.`)) return;
+      busy(b, true, 'Forgetting…');
+      try {
+        const r = await api(`/sources/${b.dataset.forget}`, { method: 'DELETE' });
+        toast(`Forgot ${name}: −${r.edges_deleted} edges, −${r.nodes_deleted} nodes.`);
+        await Promise.all([loadSources(), loadGraph()]);
+      } catch (err) { toast(err.message, 'error'); busy(b, false); }
+    }));
+  } catch (err) {
+    box.innerHTML = errorHtml(err);
+  }
+}
+
+/* ───────────────────────── Admin ───────────────────────── */
+
+async function loadAdmin() {
+  if (!can('admin')) return;
+  $('#retention-days').value = me.workspace.retention_days || '';
+  const [members, keys, audit] = await Promise.all([
+    api('/workspace/members').catch(() => []),
+    api('/workspace/api-keys').catch(() => []),
+    api('/audit?limit=100').catch(() => []),
+  ]);
+  $('#member-list').innerHTML = members.length ? members.map((m) => `
+    <li><span title="${esc(m.email)}">${esc(m.email || m.user_id)}${m.invited ? ' <em class="muted">invited</em>' : ''}</span>
+      <select data-member="${esc(m.user_id)}" aria-label="Role of ${esc(m.email)}">${Object.keys(ROLE_RANK).map((r) =>
+        `<option${r === m.role ? ' selected' : ''}>${r}</option>`).join('')}</select>
+      <button type="button" class="icon-btn" data-remove="${esc(m.user_id)}" aria-label="Remove ${esc(m.email)}">×</button></li>`).join('')
+    : '<li class="muted small">No members yet. With sign-in off, anyone who can reach the server acts as owner.</li>';
+  $('#key-list').innerHTML = keys.length ? keys.map((k) => `
+    <li${k.revoked_at ? ' class="revoked"' : ''}><span><b>${esc(k.name)}</b> <span class="mono muted">${esc(k.prefix)}…</span></span>
+      <span class="tag">${esc(k.role)}</span>
+      <span class="muted small">${k.revoked_at ? 'revoked' : k.last_used_at ? `used ${esc(when(k.last_used_at))}` : 'never used'}</span>
+      ${k.revoked_at ? '' : `<button type="button" class="icon-btn" data-revoke="${esc(k.id)}" aria-label="Revoke ${esc(k.name)}">×</button>`}</li>`).join('')
+    : '<li class="muted small">No API keys.</li>';
+  $('#audit-list').innerHTML = audit.map((a) => `
+    <li><span class="mono">${esc(a.action)}</span> <span class="muted">${esc(a.details?.filename || a.details?.name || a.details?.email || '')}</span>
+      <div class="meta small muted">${esc(a.actor)} · ${esc(when(a.at))}</div></li>`).join('') || '<li class="muted small">Nothing yet.</li>';
+
+  document.querySelectorAll('[data-member]').forEach((sel) => sel.addEventListener('change', async () => {
+    try { await api(`/workspace/members/${sel.dataset.member}`, { method: 'PATCH', json: { role: sel.value } }); toast('Role changed.'); }
+    catch (err) { toast(err.message, 'error'); }
+    loadAdmin();
+  }));
+  document.querySelectorAll('[data-remove]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Remove this member from the workspace?')) return;
+    try { await api(`/workspace/members/${b.dataset.remove}`, { method: 'DELETE' }); } catch (err) { toast(err.message, 'error'); }
+    loadAdmin();
+  }));
+  document.querySelectorAll('[data-revoke]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Revoke this API key? Anything using it stops working.')) return;
+    try { await api(`/workspace/api-keys/${b.dataset.revoke}`, { method: 'DELETE' }); } catch (err) { toast(err.message, 'error'); }
+    loadAdmin();
+  }));
+}
+
+function initAdmin() {
+  $('#sources-refresh').addEventListener('click', loadSources);
+  $('#retention-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const ws = await api('/workspace', { method: 'PATCH', json: { retention_days: Number($('#retention-days').value) || 0 } });
+      me.workspace.retention_days = ws.retention_days;
+      toast(ws.retention_days ? `Sources older than ${ws.retention_days} days will be forgotten.` : 'Sources are kept forever.');
+    } catch (err) { toast(err.message, 'error'); }
+  });
+  $('#retention-run').addEventListener('click', async () => {
+    try {
+      const r = await api('/retention/run', { method: 'POST' });
+      toast(`Retention: forgot ${plural(r.sources_forgotten, 'source')}.`);
+      await loadGraph(); loadAdmin();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+  $('#member-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/workspace/members', { method: 'POST', json: { email: $('#member-email').value.trim(), role: $('#member-role').value } });
+      $('#member-email').value = '';
+      toast('Invited. They get access when they sign in with that email.');
+      loadAdmin();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+  $('#key-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const k = await api('/workspace/api-keys', { method: 'POST', json: { name: $('#key-name').value.trim(), role: $('#key-role').value } });
+      $('#key-name').value = '';
+      $('#key-created').innerHTML = `<div class="key-once"><p class="small">Copy this key now; it is not shown again.</p>
+        <code class="mono">${esc(k.key)}</code></div>`;
+      loadAdmin();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+}
+
+/* ───────────────────────── Account: sign-in & workspaces ───────────────────────── */
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src; s.onload = resolve; s.onerror = () => reject(new Error(`Could not load ${src}`));
+    document.head.append(s);
+  });
+}
+
+async function initAuth() {
+  let cfg = { mode: 'open' };
+  try { cfg = await (await fetch(`${apiBase}/auth/config`, { cache: 'no-store' })).json(); } catch { return; }
+  if (!cfg.supabase || apiKey) return; // open server, or this browser uses an API key
+  try {
+    await loadScript('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js');
+  } catch (err) { toast(err.message, 'error'); return; }
+  supa = window.supabase.createClient(cfg.supabase.url, cfg.supabase.anon_key);
+  const { data } = await supa.auth.getSession();
+  accessToken = data.session?.access_token || '';
+  supa.auth.onAuthStateChange((_event, session) => {
+    const had = accessToken;
+    accessToken = session?.access_token || '';
+    if (!had && accessToken) { $('#signin').close(); loadAccount().then(() => loadGraph()); }
+  });
+  $('#sign-out').hidden = false;
+  $('#sign-out').addEventListener('click', async () => { await supa.auth.signOut(); accessToken = ''; location.reload(); });
+  if (!accessToken) openSignIn();
+}
+
+function openSignIn() {
+  const d = $('#signin');
+  if (!supa || d.open) return;
+  d.showModal();
+}
+
+function initSignIn() {
+  $('#signin-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const email = $('#signin-email').value.trim();
+    const password = $('#signin-password').value;
+    const btn = $('#signin-submit');
+    busy(btn, true, 'Signing in…');
+    try {
+      if (password) {
+        const { error } = await supa.auth.signInWithPassword({ email, password });
+        if (error) throw error;
+      } else {
+        const { error } = await supa.auth.signInWithOtp({ email, options: { emailRedirectTo: location.href } });
+        if (error) throw error;
+        $('#signin-note').textContent = `We emailed a sign-in link to ${email}.`;
+      }
+    } catch (err) {
+      $('#signin-note').textContent = err.message || 'Sign-in failed.';
+    } finally {
+      busy(btn, false);
+    }
+  });
+}
+
+async function loadAccount() {
+  try {
+    me = await api('/me');
+  } catch (err) {
+    me = null;
+    if (err.status === 404 && workspace) { workspace = ''; localStorage.removeItem(WS_STORAGE_KEY); return loadAccount(); }
+    return;
+  }
+  $('#role-tag').hidden = false;
+  $('#role-tag').textContent = me.role;
+  $('#role-tag').title = me.actor;
+  $('#tab-admin').hidden = !can('admin');
+  moveTabBlob(activeTool, false);
+  const sel = $('#ws-select');
+  const list = await api('/workspaces').catch(() => []);
+  sel.innerHTML = list.map((w) => `<option value="${esc(w.slug)}"${w.id === me.workspace.id ? ' selected' : ''}>${esc(w.name)}</option>`).join('');
+  sel.hidden = list.length < 2;
+}
+
+function initWorkspaces() {
+  $('#ws-select').addEventListener('change', async (e) => {
+    workspace = e.target.value;
+    localStorage.setItem(WS_STORAGE_KEY, workspace);
+    graphState.selected = null;
+    await loadAccount();
+    await loadGraph();
+    loadReview();
+    if (activeTool === 'sources') loadSources();
+    if (activeTool === 'admin') { if (can('admin')) loadAdmin(); else showTool('store'); }
+    toast(`Switched to ${me?.workspace?.name || workspace}.`);
+  });
+}
+
 /* ───────────────────────── Boot ───────────────────────── */
 
 async function boot() {
@@ -819,6 +1102,9 @@ async function boot() {
   initAsk();
   initDeep();
   initGraphToolbar();
+  initAdmin();
+  initSignIn();
+  initWorkspaces();
   L.progress(15, 'tracing nodes');
 
   if (typeof cytoscape !== 'function') {
@@ -835,6 +1121,8 @@ async function boot() {
     L.finish('API offline');
     return;
   }
+  await initAuth();
+  await loadAccount();
   await loadGraph();
   L.progress(80, 'applying forgetting curve');
   await loadReview();

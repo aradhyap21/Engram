@@ -1,7 +1,8 @@
 # Render blueprint: https://render.com/docs/blueprint-spec
 # Dashboard -> New -> Blueprint -> pick this repository. Render asks for the
-# values marked `sync: false`; ENGRAM_API_KEY is generated for you (copy it
-# from the service's Environment tab and paste it into the UI's Settings).
+# values marked `sync: false` (leave the Supabase ones empty to skip sign-in);
+# ENGRAM_API_KEY is generated for you: it acts as an owner key (copy it from
+# the service's Environment tab and paste it into the UI's Settings).
 services:
   - type: web
     name: engram
@@ -26,6 +27,19 @@ services:
       # so without this anyone with the URL could read and change your data.
       - key: ENGRAM_API_KEY
         generateValue: true
+      # Background workers for uploads, inside the web process.
+      - key: ENGRAM_WORKERS
+        value: "2"
+      - key: ENGRAM_LOG_FORMAT
+        value: json
+      # Optional: sign-in with Supabase Auth (Project Settings -> API). With these
+      # set, people sign in in the UI; the first to sign in owns the workspace.
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_JWT_SECRET
+        sync: false
       # The RLM sandbox runs model-written code; docs/rlm/security.md says to
       # keep it off on any server other people can reach.
       - key: ENGRAM_RLM_ENABLED

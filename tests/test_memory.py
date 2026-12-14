@@ -4,11 +4,12 @@ real Postgres with pgvector (the `pg` fixture in conftest.py). Skipped when
 ENGRAM_TEST_DATABASE_URL is not set.
 """
 
+import contextvars
 import threading
 
 import pytest
 
-from backend import db, memory, migrate
+from backend import auth, context, db, memory, migrate
 
 
 def _node(content, **kw):
@@ -47,7 +48,7 @@ class TestNodes:
 
     def test_reinforce_node_is_atomic_under_concurrency(self, pg):
         n = _node("Popular")
-        threads = [threading.Thread(target=memory.reinforce_node, args=(n["id"], 0.1)) for _ in range(20)]
+        threads = [threading.Thread(target=contextvars.copy_context().run, args=(memory.reinforce_node, n["id"], 0.1)) for _ in range(20)]
         for t in threads:
             t.start()
         for t in threads:
@@ -164,7 +165,8 @@ class TestInfrastructure:
 
     def test_existing_supabase_schema_is_adopted(self, pg):
         """A database created by the old schema.sql keeps its rows, and JSON embeddings move to pgvector."""
-        db.execute("drop table if exists edges, nodes, schema_migrations cascade")
+        db.execute("drop table if exists edges, nodes, audit_log, jobs, sources, api_keys, memberships, users, "
+                   "workspaces, schema_migrations cascade")
         db.execute(
             """create table nodes (id uuid default gen_random_uuid() primary key, content text not null,
                    entity_type text, canonical_name text, aliases jsonb default '[]'::jsonb, embedding jsonb,
@@ -181,7 +183,11 @@ class TestInfrastructure:
                    select a.id, b.id, 'lives_in' from nodes a, nodes b
                     where a.content = 'Sarah Chen' and b.content = 'Seattle';"""
         )
-        assert migrate.migrate() == ["0001_initial_schema", "0002_pgvector_embeddings"]
+        assert migrate.migrate() == ["0001_initial_schema", "0002_pgvector_embeddings",
+                                     "0003_workspaces_sources_jobs"]
+        # every old row now belongs to the new "default" workspace
+        auth._default_ws = None
+        context.set_principal(context.Principal(auth.default_workspace_id(), "owner", "test"))
         sarah = next(n for n in memory.get_all_nodes() if n["content"] == "Sarah Chen")
         assert sarah["aliases"] == ["S. Chen"]
         assert memory.get_similar_candidates([0.1, 0.2, 0.3], threshold=0.99)[0]["id"] == sarah["id"]

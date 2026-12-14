@@ -54,6 +54,9 @@ def migrate() -> list[str]:
     """Apply every pending migration; return the versions applied."""
     applied: list[str] = []
     with db.connection() as conn:
+        # Migrations may touch every workspace's rows, so row-level security is
+        # bypassed for this session (and reset in the finally block).
+        conn.execute("select set_config('app.rls_bypass', 'on', false)")
         conn.execute("select pg_advisory_lock(%s)", (_LOCK_ID,))
         try:
             _ensure_table(conn)
@@ -69,6 +72,7 @@ def migrate() -> list[str]:
                 applied.append(path.stem)
         finally:
             conn.execute("select pg_advisory_unlock(%s)", (_LOCK_ID,))
+            conn.execute("select set_config('app.rls_bypass', 'off', false)")
             conn.commit()
     return applied
 

@@ -7,7 +7,7 @@ order in which other test files import the app.
 """
 
 import os
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -93,53 +93,67 @@ class TestChunking:
 
 
 class TestUpload:
-    def _upload(self, text="Alpha caused Beta. " * 300):
-        fake_upload = MagicMock()
-        fake_upload.process_uploaded_document = AsyncMock(
-            return_value={"text": text, "filename": "doc.pdf"}
-        )
-        return patch.object(main, "upload", fake_upload)
+    """Uploads are queued as background jobs; the worker is tested in test_jobs.py."""
 
-    def test_stores_every_chunk_and_sums_counts(self):
-        with self._upload(), patch.object(
-            main, "_ingest_text",
-            return_value={"nodes_stored": 2, "edges_stored": 1, "node_ids": ["n1", "n2"]},
-        ) as ingest:
-            res = client.post("/memory/upload", files={"file": ("doc.pdf", b"%PDF", "application/pdf")})
+    @pytest.fixture
+    def queued(self):
+        calls = []
 
-        assert res.status_code == 200
+        def fake_create(filename, mime, content):
+            calls.append((filename, mime, content))
+            return {"job_id": f"j{len(calls)}", "source_id": f"s{len(calls)}", "filename": filename}
+
+        with patch.object(main.jobs, "create_upload", side_effect=fake_create):
+            yield calls
+
+    def test_single_file_is_queued(self, queued):
+        res = client.post("/memory/upload", files={"file": ("doc.pdf", b"%PDF", "application/pdf")})
+        assert res.status_code == 202
+        assert res.json() == {"jobs": [{"job_id": "j1", "source_id": "s1", "filename": "doc.pdf"}], "rejected": []}
+        assert queued == [("doc.pdf", "application/pdf", b"%PDF")]
+
+    def test_many_files_at_once(self, queued):
+        files = [("files", (f"f{i}.txt", f"text {i}".encode(), "text/plain")) for i in range(5)]
+        res = client.post("/memory/upload", files=files)
+        assert res.status_code == 202
+        assert [j["filename"] for j in res.json()["jobs"]] == [f"f{i}.txt" for i in range(5)]
+
+    def test_unsupported_and_empty_files_are_rejected_others_queued(self, queued):
+        files = [("files", ("ok.md", b"# hi", "text/markdown")),
+                 ("files", ("x.exe", b"MZ", "application/octet-stream")),
+                 ("files", ("old.doc", b"\xd0\xcf", "application/msword")),
+                 ("files", ("empty.txt", b"", "text/plain"))]
+        res = client.post("/memory/upload", files=files)
         body = res.json()
-        assert body["chunks"] == ingest.call_count >= 2
-        assert body["nodes_stored"] == 2 * body["chunks"]
-        assert body["edges_stored"] == body["chunks"]
-        assert body["chunks_failed"] == 0
-        assert body["filename"] == "doc.pdf"
+        assert res.status_code == 202
+        assert [j["filename"] for j in body["jobs"]] == ["ok.md"]
+        assert {r["filename"] for r in body["rejected"]} == {"x.exe", "old.doc", "empty.txt"}
+        assert ".docx" in next(r["error"] for r in body["rejected"] if r["filename"] == "old.doc")
 
-    def test_failed_chunks_are_skipped(self):
-        results = [ValueError("bad"), {"nodes_stored": 1, "edges_stored": 0, "node_ids": ["n"]}]
-        with self._upload("One. Two."), patch.object(main, "_chunk_text", return_value=["c1", "c2"]), \
-                patch.object(main, "_ingest_text", side_effect=results):
-            res = client.post("/memory/upload", files={"file": ("doc.pdf", b"%PDF", "application/pdf")})
-        assert res.status_code == 200
-        assert res.json()["chunks_failed"] == 1
-        assert res.json()["nodes_stored"] == 1
-
-    def test_all_chunks_failing_returns_422(self):
-        with self._upload("One."), patch.object(main, "_ingest_text", side_effect=ValueError("bad")):
-            res = client.post("/memory/upload", files={"file": ("doc.pdf", b"%PDF", "application/pdf")})
+    def test_only_rejected_files_is_422(self, queued):
+        res = client.post("/memory/upload", files={"file": ("x.exe", b"MZ", "application/octet-stream")})
         assert res.status_code == 422
+        assert queued == []
 
-    def test_unsupported_file_returns_parser_error(self):
-        from fastapi import HTTPException
+    def test_file_over_the_limit_is_rejected(self, queued, monkeypatch):
+        monkeypatch.setenv("ENGRAM_MAX_UPLOAD_MB", "1")
+        big = b"a" * (1024 * 1024 + 1)
+        res = client.post("/memory/upload", files=[("files", ("big.txt", big, "text/plain")),
+                                                   ("files", ("small.txt", b"ok", "text/plain"))])
+        body = res.json()
+        assert [j["filename"] for j in body["jobs"]] == ["small.txt"]
+        assert "larger than 1 MB" in body["rejected"][0]["error"]
 
-        fake_upload = MagicMock()
-        fake_upload.process_uploaded_document = AsyncMock(
-            side_effect=HTTPException(status_code=400, detail="Unsupported file format.")
-        )
-        with patch.object(main, "upload", fake_upload):
-            res = client.post("/memory/upload", files={"file": ("x.exe", b"MZ", "application/octet-stream")})
-        assert res.status_code == 400
-        assert res.json() == {"error": "Unsupported file format."}
+    def test_no_files_is_422(self, queued):
+        assert client.post("/memory/upload").status_code == 422
+
+    def test_viewer_cannot_upload(self, queued):
+        from backend.context import Principal
+
+        with patch.object(main.auth, "resolve", return_value=Principal("w", "viewer", "t")):
+            res = client.post("/memory/upload", files={"file": ("a.txt", b"x", "text/plain")})
+        assert res.status_code == 403
+        assert queued == []
 
 
 # ---------------------------------------------------------------------------

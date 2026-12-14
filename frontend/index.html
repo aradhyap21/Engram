@@ -43,6 +43,12 @@
       <span><b id="stat-edges">–</b> edges</span>
       <button type="button" class="stat-review" id="stat-review-btn"><b id="stat-review">–</b> to review</button>
     </div>
+    <div class="account" id="account">
+      <label class="sr-only" for="ws-select">Workspace</label>
+      <select id="ws-select" class="ws-select" title="Workspace" hidden></select>
+      <span class="role-tag mono" id="role-tag" hidden></span>
+      <button type="button" class="btn ghost sm" id="sign-out" hidden>Sign out</button>
+    </div>
     <button type="button" class="api-pill" id="api-pill" title="API connection settings">
       <span class="dot" id="api-dot" data-state="checking"></span>
       <span id="api-text">Connecting…</span>
@@ -58,6 +64,8 @@
         <button role="tab" class="tool-tab" id="tab-ask" aria-controls="panel-ask" aria-selected="false" data-tool="ask">Ask</button>
         <button role="tab" class="tool-tab" id="tab-deep" aria-controls="panel-deep" aria-selected="false" data-tool="deep">Deep</button>
         <button role="tab" class="tool-tab" id="tab-review" aria-controls="panel-review" aria-selected="false" data-tool="review">Review <span class="count" id="review-count" hidden></span></button>
+        <button role="tab" class="tool-tab" id="tab-sources" aria-controls="panel-sources" aria-selected="false" data-tool="sources">Sources</button>
+        <button role="tab" class="tool-tab" id="tab-admin" aria-controls="panel-admin" aria-selected="false" data-tool="admin" hidden>Admin</button>
       </div>
 
       <!-- Store -->
@@ -67,10 +75,10 @@
           <label class="label" for="store-text">Text</label>
           <textarea id="store-text" rows="5" placeholder="Type or paste something to remember…"></textarea>
           <label class="dropzone" id="dropzone">
-            <input type="file" id="store-file" accept=".pdf,.docx,.doc,.txt,.md" hidden>
+            <input type="file" id="store-file" accept=".pdf,.docx,.txt,.md,.markdown,.csv,.json,.log" multiple hidden>
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 001 1h14a1 1 0 001-1v-3"/></svg>
-            <span>Drop a PDF, Word or text file</span>
-            <small>or <u>browse</u> · long files are split into chunks</small>
+            <span>Drop PDF, Word or text files</span>
+            <small>or <u>browse</u> · several at once · processed in the background</small>
           </label>
           <button type="submit" class="btn primary" id="store-submit">Store memory</button>
         </form>
@@ -124,6 +132,48 @@
         <p class="muted small">Entity resolution wasn't sure about these. Decide whether each is new or a duplicate.</p>
         <div id="review-list" class="stack"></div>
       </section>
+
+      <!-- Sources -->
+      <section class="panel" id="panel-sources" role="tabpanel" aria-labelledby="tab-sources" hidden>
+        <div class="row between"><h2>Sources</h2><button type="button" class="btn ghost sm" id="sources-refresh">↻ Refresh</button></div>
+        <p class="muted small">Every document and text the graph was built from. Forgetting one removes its facts, and entities nothing else mentions.</p>
+        <div id="sources-list" class="stack"></div>
+      </section>
+
+      <!-- Admin -->
+      <section class="panel" id="panel-admin" role="tabpanel" aria-labelledby="tab-admin" hidden>
+        <h2>Workspace</h2>
+        <form id="retention-form" class="stack">
+          <label class="label" for="retention-days">Keep sources for (days)</label>
+          <div class="row">
+            <input id="retention-days" type="number" min="0" max="36500" placeholder="forever">
+            <button type="submit" class="btn outline sm">Save</button>
+            <button type="button" class="btn ghost sm" id="retention-run">Run now</button>
+          </div>
+          <small class="muted">Older sources are forgotten automatically (0 or empty = keep forever).</small>
+        </form>
+
+        <h3 class="eyebrow">Members</h3>
+        <form id="member-form" class="row">
+          <input id="member-email" type="email" placeholder="email@company.com" required aria-label="Email to invite">
+          <select id="member-role" aria-label="Role"><option>viewer</option><option selected>editor</option><option>admin</option><option>owner</option></select>
+          <button type="submit" class="btn outline sm">Invite</button>
+        </form>
+        <ul id="member-list" class="admin-list"></ul>
+
+        <h3 class="eyebrow">API keys</h3>
+        <form id="key-form" class="row">
+          <input id="key-name" type="text" placeholder="Key name, e.g. ingest-bot" required aria-label="Key name">
+          <select id="key-role" aria-label="Key role"><option>viewer</option><option selected>editor</option><option>admin</option></select>
+          <button type="submit" class="btn outline sm">Create</button>
+        </form>
+        <div id="key-created"></div>
+        <ul id="key-list" class="admin-list"></ul>
+
+        <h3 class="eyebrow">Audit log</h3>
+        <ol id="audit-list" class="admin-list audit"></ol>
+      </section>
+
     </aside>
 
     <!-- ───── Graph ───── -->
@@ -170,6 +220,20 @@
       <div class="row end">
         <button type="button" class="btn ghost" id="settings-cancel">Cancel</button>
         <button type="submit" class="btn primary">Save &amp; reconnect</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="signin">
+    <form method="dialog" class="dialog-body" id="signin-form">
+      <h2>Sign in to Engram</h2>
+      <p class="muted small" id="signin-note">Use your work email.</p>
+      <label class="label" for="signin-email">Email</label>
+      <input id="signin-email" type="email" autocomplete="email" required>
+      <label class="label" for="signin-password">Password <span class="muted">(leave empty to get a sign-in link by email)</span></label>
+      <input id="signin-password" type="password" autocomplete="current-password">
+      <div class="row end">
+        <button type="submit" class="btn primary" id="signin-submit">Sign in</button>
       </div>
     </form>
   </dialog>

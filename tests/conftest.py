@@ -33,7 +33,8 @@ def _migrated_test_db():
 
     previous = os.environ.get("DATABASE_URL")
     os.environ["DATABASE_URL"] = TEST_DATABASE_URL
-    db.execute("drop table if exists edges, nodes, schema_migrations cascade")
+    db.execute("drop table if exists edges, nodes, audit_log, jobs, sources, api_keys, memberships, users, "
+               "workspaces, schema_migrations cascade")
     migrate.migrate()
     yield
     db.close_pool()
@@ -43,12 +44,41 @@ def _migrated_test_db():
 
 @pytest.fixture
 def pg(_migrated_test_db, monkeypatch):
-    """The `db` module pointed at the test database, with empty tables."""
-    from backend import db
+    """
+    The `db` module pointed at the test database, with empty tables, acting
+    as an owner of the "default" workspace.
+    """
+    from backend import auth, context, db
 
     monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
-    db.execute("truncate edges, nodes")
-    return db
+    with context.system_scope():
+        db.execute("truncate edges, nodes, audit_log, jobs, sources, api_keys, memberships, users")
+        db.execute("delete from workspaces where slug <> 'default'")
+    auth._default_ws = None
+    with context.acting_as(context.Principal(auth.default_workspace_id(), "owner", "test")):
+        yield db
+    auth._default_ws = None
+
+
+FAKE_WORKSPACE = "00000000-0000-4000-8000-000000000001"
+
+
+@pytest.fixture(autouse=True)
+def _no_database_for_unit_tests(request, monkeypatch):
+    """
+    Route tests that mock the data layer don't have a database, but every
+    request is resolved to a workspace first. Give them a fixed one and make
+    the source bookkeeping in POST /memory a no-op. Tests using `pg` (or
+    marked `real_db`) get the real thing.
+    """
+    if "pg" in request.fixturenames or request.node.get_closest_marker("real_db"):
+        return
+    from backend import auth, jobs
+
+    monkeypatch.setattr(auth, "default_workspace_id", lambda: FAKE_WORKSPACE)
+    monkeypatch.setattr(jobs, "create_text_source", lambda text: None)
+    monkeypatch.setattr(jobs, "finish_text_source", lambda *a, **k: None)
+    monkeypatch.setattr("backend.audit.record", lambda *a, **k: None)
 
 
 def pytest_configure(config):
@@ -58,6 +88,7 @@ def pytest_configure(config):
     Runs before test modules (and backend.ai's client) are imported. DATABASE_URL
     stays a placeholder, so integration tests cannot write to your database.
     """
+    config.addinivalue_line("markers", "real_db: uses the test database through its own fixtures")
     markexpr = config.getoption("markexpr", "") or ""
     if "integration" in markexpr and "not integration" not in markexpr:
         from dotenv import dotenv_values

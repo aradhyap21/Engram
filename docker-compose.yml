@@ -1,11 +1,43 @@
-# Local development database: Postgres 16 with pgvector.
+# Engram with Postgres 16 + pgvector.
 #
-#   docker compose up -d db
-#   DATABASE_URL=postgresql://engram:engram@localhost:5432/engram
+#   docker compose up --build           the whole stack on http://localhost:8000
+#   docker compose up -d db             just the database, for running the app from source:
+#                                       DATABASE_URL=postgresql://engram:engram@localhost:5432/engram
 #
-# Engram applies its migrations when it starts. Data persists in the
-# engram-db volume (docker compose down -v deletes it).
+# NVIDIA_API_KEY (and any other setting) is read from .env. Engram applies its
+# migrations when it starts. Data persists in the engram-db volume
+# (docker compose down -v deletes it).
 services:
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql://engram:engram@db:5432/engram
+      ENGRAM_WORKERS: "2"
+    ports:
+      - "8000:8000"
+
+  # Optional extra workers for big upload backlogs: docker compose --profile workers up
+  worker:
+    build: .
+    profiles: ["workers"]
+    command: ["python", "-m", "backend.jobs"]
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql://engram:engram@db:5432/engram
+      ENGRAM_AUTO_MIGRATE: "0"
+
+
   db:
     image: pgvector/pgvector:pg16
     environment:

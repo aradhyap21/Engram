@@ -114,15 +114,16 @@ button:focus-visible, a:focus-visible, .dropzone:focus-within, summary:focus-vis
 .tool-tabs {
   --tab-accent: var(--cyan);
   position: relative; isolation: isolate;
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 12px; border-bottom: 1px solid var(--line);
+  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; padding: 12px 10px; border-bottom: 1px solid var(--line);
 }
 /* Each tool's indicator takes the colour of that tool's main action. */
 .tool-tabs[data-active="deep"] { --tab-accent: var(--violet); }
 .tool-tabs[data-active="review"] { --tab-accent: var(--amber); }
+.tool-tab[hidden] { display: none; }
 .tool-tab {
   position: relative; z-index: 1;
-  font: 600 13px var(--sans); color: var(--muted); background: transparent; cursor: pointer;
-  border: 1px solid transparent; border-radius: 7px; padding: 8px 4px;
+  font: 600 12px var(--sans); color: var(--muted); background: transparent; cursor: pointer;
+  border: 1px solid transparent; border-radius: 7px; padding: 8px 2px;
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
   transition: color .2s ease, background-color .2s ease;
 }
@@ -307,3 +308,29 @@ dialog::backdrop { background: rgba(2, 4, 10, .6); }
   .draw { stroke-dashoffset: 0; }
   .pop { transform: none; }
 }
+
+/* ---------- Account, jobs, sources, admin ---------- */
+.account { display: flex; align-items: center; gap: 8px; margin-left: auto; margin-right: 12px; }
+.ws-select { font: 500 12px var(--sans); background: var(--field); color: var(--text); border: 1px solid var(--line-3); border-radius: 7px; padding: 4px 8px; max-width: 180px; }
+.role-tag { font-size: 11px; color: var(--muted); border: 1px solid var(--line-3); border-radius: 999px; padding: 1px 8px; }
+.progress { height: 4px; border-radius: 2px; background: var(--line); margin-top: 6px; overflow: hidden; }
+.progress i { display: block; height: 100%; background: var(--cyan); transition: width .4s ease; }
+.recent-item.job[data-status="failed"] .progress i { background: var(--red); }
+.recent-item.job[data-status="failed"] .meta { color: var(--red); white-space: normal; }
+.recent-item.job[data-status="succeeded"] .progress i { background: var(--green); }
+.source-card { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: var(--field); display: flex; flex-direction: column; gap: 4px; }
+.source-card strong { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.source-card .meta { color: var(--muted); }
+.source-card .btn { align-self: flex-start; margin-top: 4px; }
+.source-card[data-status="failed"] .tag, .error-text { color: var(--red); }
+.source-card[data-status="ready"] .tag { color: var(--green); }
+.admin-list { list-style: none; display: flex; flex-direction: column; gap: 6px; padding: 0; margin: 0; }
+.admin-list li { display: flex; align-items: center; gap: 8px; font-size: 12px; border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; background: var(--field); flex-wrap: wrap; }
+.admin-list li > span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.admin-list li.revoked { opacity: .5; }
+.admin-list.audit li { display: block; }
+.admin-list select { font-size: 12px; background: var(--panel); color: var(--text); border: 1px solid var(--line-3); border-radius: 6px; padding: 2px 4px; }
+#panel-admin form.row input { flex: 1; min-width: 0; }
+#panel-admin form.row select { background: var(--field); color: var(--text); border: 1px solid var(--line-3); border-radius: 7px; padding: 4px; }
+.key-once { border: 1px solid var(--amber); border-radius: 8px; padding: 8px 10px; }
+.key-once code { display: block; word-break: break-all; font-size: 11px; color: var(--amber); margin-top: 4px; user-select: all; }

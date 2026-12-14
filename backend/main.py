@@ -8,9 +8,9 @@ Run from the repository root:
     uvicorn backend.main:app --reload
 """
 
-import hmac
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -30,11 +30,16 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from . import ai
+from . import admin_routes
+from . import audit
+from . import auth
+from . import context as ctx
 from . import db
+from . import jobs
 from . import memory
 from . import migrate
+from . import ops
 from . import graph
-from . import upload
 from .rlm.routes import router as rlm_router
 from .entity_resolution_v2 import resolve_entity, EntityCandidate
 from .conflict_detection import detect_conflicts
@@ -82,12 +87,21 @@ if not _NVIDIA_API_KEY:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Apply pending database migrations at startup (ENGRAM_AUTO_MIGRATE=0 turns this off)."""
+    """
+    Startup: configure logging, apply pending database migrations
+    (ENGRAM_AUTO_MIGRATE=0 turns this off) and start the background job
+    workers (ENGRAM_WORKERS threads, default 2; 0 = run `python -m backend.jobs`
+    separately). Shutdown: stop the workers and close the pool.
+    """
+    ops.configure_logging()
     if os.getenv("ENGRAM_AUTO_MIGRATE", "1").strip().lower() not in {"0", "false", "no", "off"}:
         applied = await run_in_threadpool(migrate.migrate)
         if applied:
             logging.getLogger("engram.migrate").info("Applied migrations: %s", ", ".join(applied))
+    workers = jobs.WorkerPool()
+    workers.start()
     yield
+    await run_in_threadpool(workers.stop)
     db.close_pool()
 
 
@@ -96,8 +110,10 @@ app = FastAPI(title="Engram", version="1.0.0", lifespan=lifespan)
 # ---------------------------------------------------------------------------
 # Access control
 #
-#   ENGRAM_API_KEY       If set, every API route except /health requires the
-#                        header "X-API-Key: <key>" (or "Authorization: Bearer").
+#   Who may call the API, and in which workspace with which role, is decided
+#   by backend/auth.py (Supabase sign-in, workspace API keys, ENGRAM_API_KEY,
+#   or open local mode). Public: /health, /ready, /metrics, /auth/config and
+#   the web UI.
 #   ENGRAM_CORS_ORIGINS  Comma-separated extra origins allowed to call the API
 #                        from a browser. localhost / 127.0.0.1 on any port are
 #                        always allowed; add "null" to allow file:// pages.
@@ -108,7 +124,8 @@ app = FastAPI(title="Engram", version="1.0.0", lifespan=lifespan)
 # ---------------------------------------------------------------------------
 
 _LOCAL_ORIGIN = re.compile(r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$")
-_PROTECTED_PREFIXES = ("/memory", "/graph", "/review", "/rlm")
+_PROTECTED_PREFIXES = ("/memory", "/graph", "/review", "/rlm", "/me", "/workspaces", "/workspace",
+                       "/jobs", "/sources", "/audit", "/retention")
 
 
 def _extra_origins() -> list[str]:
@@ -122,30 +139,53 @@ def _origin_allowed(origin: str, request) -> bool:
     return origin == f"{request.url.scheme}://{request.headers.get('host', '')}"
 
 
-def _api_key_ok(request) -> bool:
-    expected = os.getenv("ENGRAM_API_KEY", "")
-    if not expected:
-        return True
-    provided = request.headers.get("x-api-key", "")
-    auth = request.headers.get("authorization", "")
-    if not provided and auth.lower().startswith("bearer "):
-        provided = auth[7:]
-    return hmac.compare_digest(provided.encode(), expected.encode())
+def _protected(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in _PROTECTED_PREFIXES)
+
+
+def _route_label(request) -> str:
+    """The route template (/review/{node_id}), so metrics don't explode per id."""
+    route = request.scope.get("route")
+    return getattr(route, "path", None) or ("static" if request.method == "GET" else "unmatched")
 
 
 @app.middleware("http")
 async def access_control(request, call_next):
-    if request.method == "OPTIONS":  # CORS preflight: handled by CORSMiddleware
-        return await call_next(request)
-    origin = request.headers.get("origin")
-    if origin and not _origin_allowed(origin, request):
-        return JSONResponse(status_code=403, content={"error": f"Origin '{origin}' is not allowed."})
-    if request.url.path.startswith(_PROTECTED_PREFIXES) and not _api_key_ok(request):
-        return JSONResponse(
-            status_code=401,
-            content={"error": "Missing or invalid API key. Send it in the X-API-Key header."},
-        )
-    return await call_next(request)
+    started = time.perf_counter()
+    rid = ops.new_request_id(request.headers.get("x-request-id"))
+    rid_token = ops.request_id.set(rid)
+    principal_token = None
+    try:
+        if request.method == "OPTIONS":  # CORS preflight: handled by CORSMiddleware
+            response = await call_next(request)
+        else:
+            origin = request.headers.get("origin")
+            if origin and not _origin_allowed(origin, request):
+                response = JSONResponse(status_code=403, content={"error": f"Origin '{origin}' is not allowed."})
+            elif _protected(request.url.path):
+                try:
+                    principal = await run_in_threadpool(auth.resolve, request.headers)
+                except auth.AuthError as exc:
+                    response = JSONResponse(status_code=exc.status, content={"error": exc.message})
+                except RuntimeError as exc:
+                    response = JSONResponse(status_code=503, content={"error": str(exc)})
+                else:
+                    principal_token = ctx.set_principal(principal)
+                    response = await call_next(request)
+            else:
+                response = await call_next(request)
+    finally:
+        if principal_token is not None:
+            ctx.set_principal(None)
+        ops.request_id.reset(rid_token)
+    response.headers["X-Request-ID"] = rid
+    ops.observe(request.method, _route_label(request), response.status_code, started)
+    return response
+
+
+@app.exception_handler(auth.AuthError)
+async def _auth_error(_request, exc: auth.AuthError):
+    return JSONResponse(status_code=exc.status, content={"error": exc.message})
 
 
 # Added after the access-control middleware so it runs first (outermost).
@@ -153,11 +193,13 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_extra_origins(),
     allow_origin_regex=_LOCAL_ORIGIN.pattern,
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type", "X-API-Key", "Authorization"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_headers=["Content-Type", "X-API-Key", "Authorization", "X-Workspace", "X-Request-ID"],
+    expose_headers=["X-Request-ID"],
 )
 
 app.include_router(rlm_router, prefix="/rlm")
+app.include_router(admin_routes.router)
 
 # ---------------------------------------------------------------------------
 # Pydantic request model
@@ -232,6 +274,13 @@ def _resolve_entity(name: str, entity_type: str, context: str) -> dict:
         logger.warning("Embedding failed for %r (%s); storing without resolution", name, exc)
         return memory.upsert_node(name, entity_type)
 
+    # Serialise resolution of the same name across concurrent uploads, so two
+    # files that both mention "Sarah Chen" can't each create her.
+    with memory.entity_lock(normalize.name_key(name)):
+        return _resolve_locked(name, entity_type, context, embedding)
+
+
+def _resolve_locked(name: str, entity_type: str, context: str, embedding: list[float]) -> dict:
     similar = memory.get_similar_candidates(embedding, threshold=0.60)
     key = normalize.name_key(name)
     for node in similar:
@@ -415,96 +464,92 @@ def _ingest_text(text: str) -> dict:
 def store_memory(request: MemoryRequest):
     """
     Accept plain text, extract entities and relationships via the LLM,
-    upsert nodes and insert edges into Supabase, and return counts.
+    upsert nodes and insert edges, and return counts. The text is recorded
+    as a source, so it can be forgotten later like an uploaded file.
     """
+    auth.need("editor")
     if not request.text or not request.text.strip():
         return JSONResponse(
             status_code=400,
             content={"error": "Request body 'text' must be a non-empty string."},
         )
 
+    source_id = None
     try:
-        return _ingest_text(request.text)
-    except ValueError as exc:
-        return JSONResponse(status_code=422, content={"error": f"Entity extraction failed: {exc}"})
-    except RuntimeError as exc:
-        return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
+        source_id = jobs.create_text_source(request.text)
+        with ctx.from_source(source_id):
+            result = _ingest_text(request.text)
+        jobs.finish_text_source(source_id, ok=True)
+        audit.record("source.ingest", "source", source_id,
+                     {"kind": "text", "nodes_stored": result["nodes_stored"], "edges_stored": result["edges_stored"]})
+        return {**result, "source_id": source_id}
     except Exception as exc:
+        if source_id:  # keep the source, marked failed, so it shows up and can be forgotten
+            try:
+                jobs.finish_text_source(source_id, ok=False, error=str(exc)[:2000])
+            except RuntimeError:
+                pass
+        if isinstance(exc, ValueError):
+            return JSONResponse(status_code=422, content={"error": f"Entity extraction failed: {exc}"})
+        if isinstance(exc, RuntimeError):
+            return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
         return JSONResponse(status_code=500, content={"error": f"Unexpected error: {exc}"})
 
 
 # ---------------------------------------------------------------------------
-# POST /memory/upload  (store a PDF / Word document)
+# POST /memory/upload  (queue documents for background ingestion)
 # ---------------------------------------------------------------------------
 
 CHUNK_SIZE = 3000  # characters per LLM extraction call
+_chunk_text = jobs.chunk_text  # kept under its old name for callers and tests
 
 
-def _chunk_text(text: str, size: int = CHUNK_SIZE) -> list[str]:
-    """Split *text* into chunks of at most ~*size* characters on sentence boundaries."""
-    sentences = re.split(r"(?<=[.!?])\s+", text.strip())
-    chunks: list[str] = []
-    current = ""
-    for sentence in sentences:
-        while len(sentence) > size:  # a single very long "sentence"
-            if current:
-                chunks.append(current)
-                current = ""
-            chunks.append(sentence[:size])
-            sentence = sentence[size:]
-        if current and len(current) + 1 + len(sentence) > size:
-            chunks.append(current)
-            current = sentence
-        else:
-            current = f"{current} {sentence}".strip()
-    if current:
-        chunks.append(current)
-    return chunks
+async def _read_limited(file: UploadFile, limit: int) -> bytes:
+    """Read an upload in 1 MB pieces, refusing it as soon as it passes *limit* bytes."""
+    parts, size = [], 0
+    while piece := await file.read(1024 * 1024):
+        size += len(piece)
+        if size > limit:
+            raise HTTPException(status_code=413, detail=f"{file.filename} is larger than {limit // (1024 * 1024)} MB.")
+        parts.append(piece)
+    return b"".join(parts)
 
 
-@app.post("/memory/upload")
-async def upload_memory(file: UploadFile = File(...)):
+@app.post("/memory/upload", status_code=202)
+async def upload_memory(files: list[UploadFile] = File(default=[]), file: UploadFile | None = File(default=None)):
     """
-    Extract text from an uploaded PDF or Word document, split it into chunks
-    and store each chunk as memory. Chunks that fail extraction are counted
-    and skipped so one bad chunk does not lose the whole document.
+    Queue one or more documents (PDF, Word .docx, .txt, .md) for background
+    ingestion. Answers 202 at once with a job per file; follow progress with
+    GET /jobs/{id}. Files of any length are split into chunks by the worker,
+    which saves progress after each chunk and resumes if it is interrupted.
     """
-    try:
-        document = await upload.process_uploaded_document(file)
-    except HTTPException as exc:
-        return JSONResponse(status_code=exc.status_code, content={"error": exc.detail})
-
-    chunks = _chunk_text(document.get("text", ""))
-    if not chunks:
-        return JSONResponse(status_code=422, content={"error": "No text could be extracted from the document."})
-
-    totals = {"nodes_stored": 0, "edges_stored": 0, "relationships_skipped": 0, "node_ids": []}
-    failed = 0
-    try:
-        for chunk in chunks:
-            try:
-                result = await run_in_threadpool(_ingest_text, chunk)
-            except ValueError:
-                failed += 1
-                continue
-            totals["nodes_stored"] += result["nodes_stored"]
-            totals["edges_stored"] += result["edges_stored"]
-            totals["relationships_skipped"] += result.get("relationships_skipped", 0)
-            totals["node_ids"].extend(result["node_ids"])
-    except RuntimeError as exc:
-        return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
-    except Exception as exc:
-        return JSONResponse(status_code=500, content={"error": f"Unexpected error: {exc}"})
-
-    if failed == len(chunks):
-        return JSONResponse(status_code=422, content={"error": "Entity extraction failed for every chunk of the document."})
-
-    return {
-        "filename": document.get("filename", file.filename),
-        "chunks": len(chunks),
-        "chunks_failed": failed,
-        **totals,
-    }
+    auth.need("editor")
+    uploads = [*files, *([file] if file is not None else [])]
+    if not uploads:
+        return JSONResponse(status_code=422, content={"error": "Send one or more files in the 'files' field."})
+    limit = jobs.max_upload_bytes()
+    queued, rejected = [], []
+    for f in uploads:
+        name = f.filename or "upload"
+        if not name.lower().endswith(jobs.SUPPORTED):
+            msg = ("Old binary .doc files are not supported; save it as .docx or PDF."
+                   if name.lower().endswith(".doc") else "Unsupported file type. Use PDF, Word (.docx), .txt or .md.")
+            rejected.append({"filename": name, "error": msg})
+            continue
+        try:
+            content = await _read_limited(f, limit)
+        except HTTPException as exc:
+            rejected.append({"filename": name, "error": exc.detail})
+            continue
+        if not content:
+            rejected.append({"filename": name, "error": "The file is empty."})
+            continue
+        try:
+            queued.append(await run_in_threadpool(jobs.create_upload, name, f.content_type, content))
+        except RuntimeError as exc:
+            return JSONResponse(status_code=503, content={"error": str(exc)})
+    status = 202 if queued else 422
+    return JSONResponse(status_code=status, content={"jobs": queued, "rejected": rejected})
 
 
 # ---------------------------------------------------------------------------
@@ -736,6 +781,7 @@ def decide_review(node_id: str, decision: ReviewDecision):
     ``keep`` clears the flag, ``merge`` folds it into ``target_id``,
     ``delete`` removes it and its edges.
     """
+    auth.need("editor")
     try:
         if memory.get_node(node_id) is None:
             return JSONResponse(status_code=404, content={"error": f"Node '{node_id}' not found."})
