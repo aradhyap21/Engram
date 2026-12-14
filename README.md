@@ -10,7 +10,7 @@ AI-powered memory engine that stores knowledge as a causal graph and retrieves i
 
 [![Engram overview: what it is, how to use it, what makes it different and where it is going](docs/media/engram-overview.gif)](docs/media/engram-overview.mp4)
 
-What Engram is, how to use it, what makes it different from RAG, and where it's going. The preview above is a GIF; [**watch the full-quality video (MP4, 1080p, 90 s)**](docs/media/engram-overview.mp4). The app screens in it use demo data.
+What Engram is, how to use it, what makes it different from RAG, and where it's going. The preview above is a silent GIF; [**watch the full video with narration (MP4, 1080p, 90 s)**](docs/media/engram-overview.mp4). The app screens in it use demo data.
 
 ## Overview
 
@@ -64,7 +64,7 @@ Engram/
 │   └── integration/             # Manual end-to-end scripts (need NVIDIA_API_KEY)
 ├── docs/
 │   ├── architecture.md          # Design & module reference
-│   ├── media/                   # Overview video (MP4) and its GIF preview
+│   ├── media/                   # Narrated overview video (MP4) and its GIF preview
 │   └── rlm/                     # RLM query format & security notes
 ├── .github/workflows/ci.yml     # CI: tests on Python 3.10/3.12/3.13 + lint
 ├── .env.example                 # Environment variable template
