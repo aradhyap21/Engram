@@ -22,7 +22,7 @@ services:
         sync: false
       - key: NVIDIA_API_KEY
         sync: false
-      # Required on a public server: the backend holds the service_role key,
+      # Required on a public server: the backend holds the database password,
       # so without this anyone with the URL could read and change your data.
       - key: ENGRAM_API_KEY
         generateValue: true
