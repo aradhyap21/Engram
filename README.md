@@ -217,6 +217,12 @@ Every push to `main` redeploys. Free instances sleep when idle; the first reques
 | `/graph` | GET | Every node and edge with current decayed weights, for the UI (read-only) |
 | `/review` | GET | Entities flagged `NEEDS_REVIEW`, each with its most similar existing entities |
 | `/review/{id}` | POST | Resolve a review item: `{"action": "keep" \| "merge" \| "delete", "target_id": "…", "reason": "…"}` (the reason goes to the audit log) |
+| `/auth/providers` | GET | The sign-in providers this server offers, and whether sign-in is required |
+| `/auth/login?provider=` | GET | Starts sign-in: redirects to the provider (Google, Microsoft, Okta or another OIDC provider) |
+| `/auth/callback` | GET | Where the provider sends the person back; opens a session (an HttpOnly cookie) and returns to the UI |
+| `/auth/me` | GET | The signed-in person, their workspaces and role, and the current workspace |
+| `/auth/workspace` | POST | Switch the session to another of the person's workspaces `{"workspace_id"}` |
+| `/auth/logout` | POST | Ends the session |
 | `/workspace` | GET | The workspace, actor and scopes of the key sent |
 | `/workspace/keys` | GET, POST | List keys / create one `{"name", "scopes"}` (the response shows the key once); `admin` scope |
 | `/workspace/keys/{id}` | DELETE | Revoke a key; `admin` scope |
@@ -265,6 +271,7 @@ python -m tests.integration.run_conflict_detection
 
 - **Browser access** is limited to localhost and the API's own address; requests from other websites are refused. Add trusted origins with `ENGRAM_CORS_ORIGINS`.
 - **API keys**: every data route takes a key in the `X-API-Key` header (or `Authorization: Bearer`). A **workspace key** (`egk_…`) works only in its workspace and only with its scopes: `read` (ask, graph, review list, audit log), `write` (store, upload, review decisions, deep query) and `admin` (manage the workspace's keys and members). `ENGRAM_API_KEY` is one key for the default workspace with every scope; while it is unset, requests without a key are allowed and act in the default workspace (local use only). Enter a key in the web UI's connection settings (the status pill). Only a hash of each key is stored.
+- **Sign-in (OIDC)**: set `ENGRAM_OIDC_PROVIDERS` (a JSON list of `{"name", "issuer", "client_id", "client_secret"}`, for example Google `https://accounts.google.com`, Microsoft `https://login.microsoftonline.com/<tenant id>/v2.0` or Okta `https://<domain>.okta.com`) and `ENGRAM_SECRET_KEY`, and register `<ENGRAM_PUBLIC_URL>/auth/callback` with each provider. People then sign in from the web UI's settings. The ID token's signature, issuer, audience, expiry and nonce are checked, and PKCE is used. Once sign-in is on, a request needs a session or a key: local mode without a key ends. A person signs in to the workspaces an admin added their verified e-mail to, and works with the scopes of their role there. Sessions last 14 days and only a hash of the session token is stored.
 - **Roles**: people are members of a workspace as viewer (read), editor (read, write), admin (also manages keys and members) or owner (also manages owners; a workspace always keeps one). Members are added by e-mail and get access once sign-in links their account.
 - **Administration**: `python -m backend.admin` creates workspaces and keys and sets members from the server (`python -m backend.admin --help`); with an `admin` key the same is available at `/workspace/keys` and `/workspace/members`.
 - **Workspaces**: every memory belongs to a workspace, and every query is limited to one. On PostgreSQL, row-level security enforces that again inside the database (requests run as the `engram_app` role the migrations create; the database user in `DATABASE_URL` needs the `CREATEROLE` privilege once, which Supabase's `postgres` user has). A request works in the workspace of the key it sent.

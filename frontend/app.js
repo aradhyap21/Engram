@@ -54,7 +54,9 @@ async function api(path, { method = 'GET', json, form } = {}) {
     if (Array.isArray(data?.detail)) msg = data.detail.map((d) => d.msg).join('; ');
     else if (typeof data?.detail === 'string') msg = data.detail;
     if (res.status === 401) {
-      msg = 'This server needs an API key. Add it in the connection settings.';
+      msg = auth.providers.length
+        ? 'Sign in to continue.'
+        : 'This server needs an API key. Add it in the connection settings.';
       setTimeout(() => $('#api-pill').click(), 300);
     }
     throw new ApiError(msg, false, res.status);
@@ -105,6 +107,79 @@ async function checkHealth() {
   $('#api-text').textContent = online ? 'API online' : 'API offline';
   $('#api-host').textContent = `· ${apiBase.replace(/^https?:\/\//, '')}`;
   return online;
+}
+
+/* ───────────────────────── Sign-in ───────────────────────── */
+
+const auth = { providers: [], me: null };
+
+async function loadAuth() {
+  auth.providers = [];
+  auth.me = null;
+  try {
+    const res = await fetch(`${apiBase}/auth/providers`);
+    if (res.ok) auth.providers = (await res.json()).providers || [];
+    if (auth.providers.length) {
+      const me = await fetch(`${apiBase}/auth/me`);
+      if (me.ok) auth.me = await me.json();
+    }
+  } catch { /* offline: checkHealth reports it */ }
+  renderAuth();
+  return auth;
+}
+
+function renderAuth() {
+  const signedIn = Boolean(auth.me);
+  $('#signin').hidden = !auth.providers.length || signedIn;
+  $('#account').hidden = !signedIn;
+  const buttons = $('#signin-buttons');
+  buttons.innerHTML = '';
+  auth.providers.forEach((name) => {
+    const a = document.createElement('a');
+    a.className = 'btn primary';
+    a.href = `${apiBase}/auth/login?provider=${encodeURIComponent(name)}&next=${encodeURIComponent(location.pathname + location.hash)}`;
+    a.textContent = `Sign in with ${name.charAt(0).toUpperCase()}${name.slice(1)}`;
+    buttons.append(a);
+  });
+  if (!signedIn) return;
+  $('#account-email').textContent = auth.me.email;
+  const select = $('#workspace-select');
+  select.innerHTML = '';
+  auth.me.workspaces.forEach((w) => {
+    const opt = document.createElement('option');
+    opt.value = w.workspace_id;
+    opt.textContent = `${w.name} (${w.role})`;
+    opt.selected = w.workspace_id === auth.me.workspace_id;
+    select.append(opt);
+  });
+  select.disabled = auth.me.workspaces.length < 2;
+  $('#account-role').textContent = auth.me.workspaces.length
+    ? ''
+    : 'You are not a member of any workspace yet. Ask an admin to add your e-mail address.';
+}
+
+function initAuth() {
+  const params = new URLSearchParams(location.search);
+  if (params.has('signin_error')) {
+    setTimeout(() => toast(params.get('signin_error'), 'error'), 500);
+    params.delete('signin_error');
+    history.replaceState(null, '', location.pathname + (params.toString() ? `?${params}` : '') + location.hash);
+  }
+  $('#workspace-select').addEventListener('change', async (e) => {
+    try {
+      await api('/auth/workspace', { method: 'POST', json: { workspace_id: e.target.value } });
+      await loadAuth();
+      await loadGraph();
+      loadReview();
+      toast(`Switched to ${e.target.selectedOptions[0]?.textContent || 'workspace'}.`);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+  $('#signout').addEventListener('click', async () => {
+    try { await api('/auth/logout', { method: 'POST' }); } catch { /* signed out either way */ }
+    location.reload();
+  });
 }
 
 function initSettings() {
@@ -835,6 +910,7 @@ async function boot() {
   const L = window.EngramLoader;
   initTabs();
   initSettings();
+  initAuth();
   initStore();
   initAsk();
   initDeep();
@@ -853,6 +929,12 @@ async function boot() {
   if (!ok) {
     showOverlay('offline');
     L.finish('API offline');
+    return;
+  }
+  await loadAuth();
+  if (auth.providers.length && !auth.me && !apiKey) {
+    L.finish('sign in to continue');
+    $('#api-pill').click();
     return;
   }
   await loadGraph();
