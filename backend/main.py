@@ -59,20 +59,8 @@ RELATION_CLASSIFICATION = {
     "knows": "cumulative",
 }
 
-_SUPABASE_URL = os.getenv("SUPABASE_URL")
-_SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 _NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY")
 
-if not _SUPABASE_URL:
-    raise RuntimeError(
-        "SUPABASE_URL is not set. "
-        "Add it to your .env file or set it as an environment variable."
-    )
-if not _SUPABASE_KEY:
-    raise RuntimeError(
-        "SUPABASE_KEY is not set. "
-        "Add it to your .env file or set it as an environment variable."
-    )
 if not _NVIDIA_API_KEY:
     raise RuntimeError(
         "NVIDIA_API_KEY is not set. "

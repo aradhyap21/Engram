@@ -1,0 +1,253 @@
+"""
+Engram — database connection.
+
+One small layer over two databases:
+
+* **PostgreSQL** (production, e.g. Supabase) when ``DATABASE_URL`` is set:
+  ``postgresql://user:password@host:5432/dbname``. Connections come from a
+  pool, and every unit of work runs in one transaction.
+* **SQLite** (local development) otherwise: a file at ``ENGRAM_SQLITE_PATH``
+  (default ``backend/memorymesh.db``), created on first use.
+
+SQL is written once with ``?`` placeholders; they become ``%s`` on Postgres.
+Rows come back as plain dicts with JSON-friendly values: ids and timestamps
+as strings, JSON columns as Python lists, booleans as ``bool``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from datetime import date, datetime
+from typing import Any
+
+#: Columns stored as JSON (jsonb on Postgres, TEXT on SQLite).
+JSON_COLUMNS = frozenset({"aliases", "embedding"})
+#: Columns stored as booleans (boolean on Postgres, INTEGER on SQLite).
+BOOL_COLUMNS = frozenset({"pending_review"})
+
+_DEFAULT_SQLITE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memorymesh.db")
+
+_SQLITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS nodes (
+    id TEXT PRIMARY KEY,
+    content TEXT NOT NULL UNIQUE,
+    entity_type TEXT,
+    canonical_name TEXT,
+    aliases TEXT DEFAULT '[]',
+    embedding TEXT,
+    pending_review INTEGER DEFAULT 0,
+    source_mention TEXT,
+    model_used TEXT,
+    decided_at TEXT,
+    reasoning TEXT,
+    strength REAL DEFAULT 1.0,
+    access_count INTEGER DEFAULT 0,
+    created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS edges (
+    id TEXT PRIMARY KEY,
+    from_id TEXT,
+    to_id TEXT,
+    relationship TEXT,
+    fact_text TEXT,
+    valid_at TEXT,
+    invalid_at TEXT,
+    weight REAL DEFAULT 1.0,
+    created_at TEXT,
+    FOREIGN KEY(from_id) REFERENCES nodes(id),
+    FOREIGN KEY(to_id) REFERENCES nodes(id)
+);
+"""
+
+
+class DatabaseError(RuntimeError):
+    """A database call failed (connection, SQL or constraint error)."""
+
+
+class IntegrityError(DatabaseError):
+    """A unique or foreign-key constraint was violated."""
+
+
+def database_url() -> str:
+    return os.getenv("DATABASE_URL", "").strip()
+
+
+def dialect() -> str:
+    """``"postgres"`` when DATABASE_URL is set, else ``"sqlite"``."""
+    return "postgres" if database_url() else "sqlite"
+
+
+def sqlite_path() -> str:
+    return os.getenv("ENGRAM_SQLITE_PATH") or _DEFAULT_SQLITE_PATH
+
+
+# ---------------------------------------------------------------------------
+# Value conversion
+# ---------------------------------------------------------------------------
+
+
+def json_param(value: Any) -> Any:
+    """Wrap a Python value for a JSON column."""
+    if value is None:
+        return None
+    if dialect() == "postgres":
+        from psycopg.types.json import Jsonb  # noqa: PLC0415
+
+        return Jsonb(value)
+    return json.dumps(value)
+
+
+def _clean(column: str, value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if column in JSON_COLUMNS and isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    if column in BOOL_COLUMNS:
+        return bool(value)
+    return value
+
+
+def _row(columns: Sequence[str], values: Sequence[Any]) -> dict:
+    return {c: _clean(c, v) for c, v in zip(columns, values)}
+
+
+# ---------------------------------------------------------------------------
+# Connections
+# ---------------------------------------------------------------------------
+
+
+class Tx:
+    """One open transaction. ``query`` returns rows; ``execute`` returns the row count."""
+
+    def __init__(self, conn: Any, is_pg: bool) -> None:
+        self._conn = conn
+        self._pg = is_pg
+
+    def _sql(self, sql: str) -> str:
+        return sql.replace("?", "%s") if self._pg else sql
+
+    def query(self, sql: str, params: Sequence[Any] = ()) -> list[dict]:
+        cur = self._conn.execute(self._sql(sql), tuple(params))
+        if cur.description is None:
+            return []
+        cols = [d[0] for d in cur.description]
+        return [_row(cols, r) for r in cur.fetchall()]
+
+    def one(self, sql: str, params: Sequence[Any] = ()) -> dict | None:
+        rows = self.query(sql, params)
+        return rows[0] if rows else None
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
+        cur = self._conn.execute(self._sql(sql), tuple(params))
+        return cur.rowcount
+
+
+_pool = None
+_pool_lock = threading.Lock()
+_sqlite_ready: set[str] = set()
+
+
+def _get_pool():
+    global _pool
+    with _pool_lock:
+        if _pool is None:
+            from psycopg_pool import ConnectionPool  # noqa: PLC0415
+
+            # prepare_threshold=None: no server-side prepared statements, so the
+            # Supabase transaction pooler (port 6543) works as well as a direct
+            # connection.
+            _pool = ConnectionPool(
+                database_url(),
+                min_size=1,
+                max_size=int(os.getenv("ENGRAM_DB_POOL_SIZE", "10")),
+                kwargs={"prepare_threshold": None},
+                open=True,
+            )
+        return _pool
+
+
+def close_pool() -> None:
+    """Close the Postgres pool (tests and shutdown)."""
+    global _pool
+    with _pool_lock:
+        if _pool is not None:
+            _pool.close()
+            _pool = None
+
+
+def _sqlite_connect() -> sqlite3.Connection:
+    path = sqlite_path()
+    # WAL lets readers and a writer work at the same time; the busy timeout
+    # makes concurrent writers wait instead of failing with "database is locked".
+    conn = sqlite3.connect(path, timeout=15, isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    if path not in _sqlite_ready:
+        conn.executescript(_SQLITE_SCHEMA)
+        _sqlite_ready.add(path)
+    return conn
+
+
+@contextmanager
+def transaction() -> Iterator[Tx]:
+    """
+    Run a unit of work in one transaction: committed on success, rolled back
+    on any exception. Driver errors are raised as :class:`DatabaseError`
+    (:class:`IntegrityError` for constraint violations).
+    """
+    if dialect() == "postgres":
+        import psycopg  # noqa: PLC0415
+
+        try:
+            with _get_pool().connection() as conn:
+                with conn.transaction():
+                    yield Tx(conn, True)
+        except psycopg.IntegrityError as exc:
+            raise IntegrityError(str(exc)) from exc
+        except psycopg.Error as exc:
+            raise DatabaseError(str(exc)) from exc
+        except Exception as exc:  # pool timeout and similar
+            if type(exc).__module__.startswith("psycopg"):
+                raise DatabaseError(str(exc)) from exc
+            raise
+        return
+
+    try:
+        conn = _sqlite_connect()
+    except sqlite3.Error as exc:
+        raise DatabaseError(str(exc)) from exc
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        yield Tx(conn, False)
+        conn.execute("COMMIT")
+    except sqlite3.IntegrityError as exc:
+        conn.execute("ROLLBACK")
+        raise IntegrityError(str(exc)) from exc
+    except sqlite3.Error as exc:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise DatabaseError(str(exc)) from exc
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def reset_sqlite_cache() -> None:
+    """Forget which SQLite files have their tables created (tests)."""
+    _sqlite_ready.clear()
