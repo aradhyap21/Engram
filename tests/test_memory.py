@@ -45,7 +45,9 @@ def reset_postgres() -> None:
     import psycopg
 
     with psycopg.connect(PG_URL, autocommit=True) as conn:
-        conn.execute("DROP TABLE IF EXISTS public.edges, public.nodes, public.schema_migrations CASCADE")
+        conn.execute(
+            "DROP TABLE IF EXISTS public.edges, public.nodes, public.workspaces, public.schema_migrations CASCADE"
+        )
 
 
 def _node(m, content, pending=False):

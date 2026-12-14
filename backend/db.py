@@ -12,6 +12,13 @@ One small layer over two databases:
 Tables are created by the migrations in ``backend/migrations`` (see
 ``backend/migrate.py``).
 
+Every transaction belongs to one workspace (tenant): the one set with
+:func:`use_workspace` for the current request, or the default workspace. On
+Postgres the transaction runs as the ``engram_app`` role with
+``engram.workspace_id`` set, so row-level security hides other workspaces'
+rows whatever the SQL says. SQLite has no RLS; ``backend/memory.py`` filters
+by workspace in every query (it does on Postgres too).
+
 SQL is written once with ``?`` placeholders; they become ``%s`` on Postgres.
 Rows come back as plain dicts with JSON-friendly values: ids and timestamps
 as strings, JSON columns as Python lists, booleans as ``bool``.
@@ -26,6 +33,7 @@ import threading
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime
 from typing import Any
 
@@ -36,6 +44,33 @@ BOOL_COLUMNS = frozenset({"pending_review"})
 
 _DEFAULT_SQLITE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memorymesh.db")
 
+
+
+#: Workspace every existing row was moved into by migration 0003.
+DEFAULT_WORKSPACE_ID = "00000000-0000-0000-0000-000000000001"
+#: Role that request transactions run as on Postgres (created by migration 0003).
+APP_ROLE = "engram_app"
+
+_workspace: ContextVar[str] = ContextVar("engram_workspace", default=DEFAULT_WORKSPACE_ID)
+
+
+def current_workspace() -> str:
+    """The workspace the current request (or task) works in."""
+    return _workspace.get()
+
+
+@contextmanager
+def use_workspace(workspace_id: str) -> Iterator[str]:
+    """Scope every transaction opened inside this block to *workspace_id*."""
+    try:
+        workspace_id = str(uuid.UUID(str(workspace_id)))
+    except ValueError as exc:
+        raise ValueError(f"Not a workspace id: {workspace_id!r}") from exc
+    token = _workspace.set(workspace_id)
+    try:
+        yield workspace_id
+    finally:
+        _workspace.reset(token)
 
 
 class DatabaseError(RuntimeError):
@@ -104,9 +139,11 @@ def _row(columns: Sequence[str], values: Sequence[Any]) -> dict:
 class Tx:
     """One open transaction. ``query`` returns rows; ``execute`` returns the row count."""
 
-    def __init__(self, conn: Any, is_pg: bool) -> None:
+    def __init__(self, conn: Any, is_pg: bool, workspace_id: str | None = None) -> None:
         self._conn = conn
         self._pg = is_pg
+        #: The workspace this transaction is scoped to (None for admin work).
+        self.workspace_id = workspace_id
 
     def _sql(self, sql: str) -> str:
         return sql.replace("?", "%s") if self._pg else sql
@@ -199,19 +236,27 @@ def _sqlite_connect() -> sqlite3.Connection:
 
 
 @contextmanager
-def transaction() -> Iterator[Tx]:
+def transaction(*, admin: bool = False) -> Iterator[Tx]:
     """
     Run a unit of work in one transaction: committed on success, rolled back
     on any exception. Driver errors are raised as :class:`DatabaseError`
     (:class:`IntegrityError` for constraint violations).
+
+    The transaction is scoped to :func:`current_workspace`. ``admin=True``
+    (migrations, workspace management) skips the scoping and runs as the
+    connecting user, which row-level security does not restrict.
     """
+    workspace_id = None if admin else current_workspace()
     if dialect() == "postgres":
         import psycopg  # noqa: PLC0415
 
         try:
             with _get_pool().connection() as conn:
                 with conn.transaction():
-                    yield Tx(conn, True)
+                    if workspace_id is not None:
+                        conn.execute(f"SET LOCAL ROLE {APP_ROLE}")
+                        conn.execute("SELECT set_config('engram.workspace_id', %s, true)", (workspace_id,))
+                    yield Tx(conn, True, workspace_id)
         except psycopg.IntegrityError as exc:
             raise IntegrityError(str(exc)) from exc
         except psycopg.Error as exc:
@@ -228,7 +273,7 @@ def transaction() -> Iterator[Tx]:
         raise DatabaseError(str(exc)) from exc
     try:
         conn.execute("BEGIN IMMEDIATE")
-        yield Tx(conn, False)
+        yield Tx(conn, False, workspace_id)
         conn.execute("COMMIT")
     except sqlite3.IntegrityError as exc:
         conn.execute("ROLLBACK")
