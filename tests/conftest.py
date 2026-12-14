@@ -18,6 +18,8 @@ import tempfile
 os.environ.setdefault("NVIDIA_API_KEY", "test-nvidia-key")
 for _var in ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_KEY"):
     os.environ[_var] = ""
+# Tests run queued jobs themselves (backend.jobs.run_pending), never in threads.
+os.environ["ENGRAM_WORKERS"] = "0"
 os.environ["ENGRAM_SQLITE_PATH"] = os.path.join(tempfile.mkdtemp(prefix="engram-test-"), "test.db")
 
 

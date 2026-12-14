@@ -70,6 +70,11 @@ function toast(message, kind = '') {
   setTimeout(() => t.remove(), 4500);
 }
 
+/* Change the label of a button that busy() already marked as working. */
+function busyLabel(btn, label) {
+  btn.innerHTML = `<span class="spinner" aria-hidden="true"></span>${esc(label)}`;
+}
+
 function busy(btn, on, label = 'Working…') {
   if (on) {
     btn.dataset.html = btn.innerHTML;
@@ -581,6 +586,19 @@ async function storeText(text, label) {
   await loadGraph({ focusIds: r.node_ids || [] });
 }
 
+/* Uploads run as background jobs: poll until the job finishes. */
+async function waitForJob(job, onProgress) {
+  for (;;) {
+    if (job.status === 'succeeded') return job.result;
+    if (job.status === 'failed' || job.status === 'cancelled') {
+      throw new ApiError((job.last_error || 'The upload failed.').replace(/^\w+Error: /, ''));
+    }
+    onProgress(job.progress || {});
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    job = await api(`/jobs/${encodeURIComponent(job.id)}`);
+  }
+}
+
 async function storeFile(file) {
   const btn = $('#store-submit');
   const name = file.name.toLowerCase();
@@ -593,7 +611,9 @@ async function storeFile(file) {
     } else if (/\.(pdf|docx?)$/.test(name)) {
       const form = new FormData();
       form.append('file', file);
-      const r = await api('/memory/upload', { method: 'POST', form });
+      const { job } = await api('/memory/upload', { method: 'POST', form });
+      const r = await waitForJob(job, (p) => busyLabel(btn,
+        p.total ? `Storing ${file.name}… ${p.done || 0}/${p.total} chunks` : `Storing ${file.name}…`));
       const failed = (r.chunks_failed ? ` · ${r.chunks_failed} chunks failed` : '')
         + (r.relationships_skipped ? ` · ${r.relationships_skipped} links skipped` : '');
       addRecent(file.name, `${plural(r.chunks, 'chunk')} · +${r.nodes_stored} nodes · +${r.edges_stored} edges${failed}`);

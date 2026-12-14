@@ -34,6 +34,7 @@ from . import db
 from . import memory
 from . import migrate
 from . import graph
+from . import jobs
 from . import upload
 from .rlm.routes import router as rlm_router
 from .entity_resolution_v2 import resolve_entity, EntityCandidate
@@ -81,7 +82,9 @@ async def lifespan(_app):
         applied = await run_in_threadpool(migrate.upgrade)
         if applied:
             logging.getLogger("engram.db").info("Applied migrations: %s", ", ".join(applied))
+    jobs.start_workers()  # ENGRAM_WORKERS, default 1
     yield
+    await run_in_threadpool(jobs.stop_workers)
     db.close_pool()
 
 
@@ -107,7 +110,7 @@ app = FastAPI(title="Engram", version="1.0.0", lifespan=lifespan)
 # ---------------------------------------------------------------------------
 
 _LOCAL_ORIGIN = re.compile(r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$")
-_PROTECTED_PREFIXES = ("/memory", "/graph", "/review", "/rlm", "/audit", "/workspace")
+_PROTECTED_PREFIXES = ("/memory", "/graph", "/review", "/rlm", "/audit", "/workspace", "/jobs")
 
 
 def _extra_origins() -> list[str]:
@@ -482,12 +485,12 @@ def _chunk_text(text: str, size: int = CHUNK_SIZE) -> list[str]:
     return chunks
 
 
-@app.post("/memory/upload")
+@app.post("/memory/upload", status_code=202)
 async def upload_memory(file: UploadFile = File(...)):
     """
     Extract text from an uploaded PDF or Word document, split it into chunks
-    and store each chunk as memory. Chunks that fail extraction are counted
-    and skipped so one bad chunk does not lose the whole document.
+    and queue a background job that stores each chunk as memory. Answers 202
+    with the job; poll ``GET /jobs/{id}`` for progress and the result.
     """
     try:
         document = await upload.process_uploaded_document(file)
@@ -497,34 +500,73 @@ async def upload_memory(file: UploadFile = File(...)):
     chunks = _chunk_text(document.get("text", ""))
     if not chunks:
         return JSONResponse(status_code=422, content={"error": "No text could be extracted from the document."})
-
-    totals = {"nodes_stored": 0, "edges_stored": 0, "relationships_skipped": 0, "node_ids": []}
-    failed = 0
     try:
-        for chunk in chunks:
-            try:
-                result = await run_in_threadpool(_ingest_text, chunk)
-            except ValueError:
-                failed += 1
-                continue
-            totals["nodes_stored"] += result["nodes_stored"]
-            totals["edges_stored"] += result["edges_stored"]
-            totals["relationships_skipped"] += result.get("relationships_skipped", 0)
-            totals["node_ids"].extend(result["node_ids"])
+        job = await run_in_threadpool(
+            jobs.enqueue, "ingest_document",
+            {"filename": document.get("filename", file.filename), "chunks": chunks},
+        )
     except RuntimeError as exc:
         return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
-    except Exception as exc:
-        return JSONResponse(status_code=500, content={"error": f"Unexpected error: {exc}"})
+    return {"job": job}
 
-    if failed == len(chunks):
-        return JSONResponse(status_code=422, content={"error": "Entity extraction failed for every chunk of the document."})
 
+def _run_ingest_job(job: dict, report) -> dict:
+    """
+    Store a document's chunks (job kind ``ingest_document``). Chunks whose
+    extraction fails are counted and skipped, so one bad chunk does not lose
+    the document. Progress is saved after every chunk, and a retry resumes
+    after the last finished one.
+    """
+    chunks: list[str] = job["payload"]["chunks"]
+    progress = {"total": len(chunks), "done": 0, "failed": 0, "nodes_stored": 0, "edges_stored": 0,
+                "relationships_skipped": 0, "node_ids": [], **(job.get("progress") or {})}
+    for i in range(progress["done"], len(chunks)):
+        try:
+            result = _ingest_text(chunks[i])
+        except ValueError:
+            progress["failed"] += 1
+        else:
+            progress["nodes_stored"] += result["nodes_stored"]
+            progress["edges_stored"] += result["edges_stored"]
+            progress["relationships_skipped"] += result.get("relationships_skipped", 0)
+            progress["node_ids"].extend(result["node_ids"])
+        progress["done"] = i + 1
+        report(progress)
+    if progress["failed"] == len(chunks):
+        raise jobs.PermanentError("Entity extraction failed for every chunk of the document.")
     return {
-        "filename": document.get("filename", file.filename),
+        "filename": job["payload"].get("filename"),
         "chunks": len(chunks),
-        "chunks_failed": failed,
-        **totals,
+        "chunks_failed": progress["failed"],
+        "nodes_stored": progress["nodes_stored"],
+        "edges_stored": progress["edges_stored"],
+        "relationships_skipped": progress["relationships_skipped"],
+        "node_ids": progress["node_ids"],
     }
+
+
+jobs.register("ingest_document", _run_ingest_job)
+
+
+@app.get("/jobs")
+def list_jobs(limit: int = 50):
+    """The workspace's recent background jobs, newest first."""
+    try:
+        return {"jobs": jobs.list_jobs(limit)}
+    except RuntimeError as exc:
+        return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
+
+
+@app.get("/jobs/{job_id}")
+def get_job(job_id: str):
+    """A job's status (queued, running, succeeded, failed), progress and, when done, its result."""
+    try:
+        job = jobs.get_job(job_id)
+    except RuntimeError as exc:
+        return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
+    if job is None:
+        return JSONResponse(status_code=404, content={"error": f"Job '{job_id}' not found."})
+    return job
 
 
 # ---------------------------------------------------------------------------
