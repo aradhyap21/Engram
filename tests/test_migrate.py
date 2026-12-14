@@ -131,7 +131,11 @@ def test_database_from_old_schema_sql_is_adopted(database):
         assert tx.one("SELECT weight FROM edges")["weight"] == 1.0
         tx.execute("UPDATE nodes SET reasoning = 'ok'")
         indexes = tx.query("SELECT indexname FROM pg_indexes WHERE tablename IN ('nodes', 'edges')")
-    assert len(indexes) == 5  # two primary keys + three, none duplicated
+    # The old unnamed indexes were reused (or replaced), not duplicated.
+    assert sorted(i["indexname"] for i in indexes) == [
+        "edges_from_id_idx", "edges_pkey", "edges_to_id_idx", "edges_workspace_idx",
+        "nodes_pkey", "nodes_workspace_content_idx", "nodes_workspace_id_id_key",
+    ]
 
 
 def test_concurrent_upgrades_apply_once(database):

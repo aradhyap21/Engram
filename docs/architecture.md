@@ -140,6 +140,19 @@ dropped); `delete` removes the node and its edges.
   UI's overlapping requests don't fail with "database is locked". There is no
   automatic switch between the two: if Postgres is down, requests fail with 503.
 - Tables come from the migrations (below).
+- **Workspaces.** Every node and edge has a `workspace_id`, and every query in
+  `memory.py` is limited to `db.current_workspace()` (a context variable set
+  per request with `db.use_workspace`; the default workspace until API keys
+  and sign-in choose one). Edges can only join nodes of their own workspace.
+  On Postgres each request transaction also runs `SET LOCAL ROLE engram_app`
+  and sets `engram.workspace_id`; row-level security policies on `workspaces`,
+  `nodes` and `edges` then hide and refuse every other workspace's rows even
+  for SQL without a workspace filter, and match nothing when no workspace is
+  set. Composite foreign keys stop cross-workspace edges even for the owner.
+  RLS guards against application bugs, not SQL injection: queries are always
+  parameterised, and a session that runs arbitrary SQL could `RESET ROLE`.
+  Migrations and workspace management use `db.transaction(admin=True)`, which
+  runs as the tables' owner.
 - Rows come back as dicts with ids and timestamps as strings, `aliases` and
   `embedding` as lists and `pending_review` as a bool, whichever database is used.
 - Embeddings are stored as JSON; similarity search runs in Python.

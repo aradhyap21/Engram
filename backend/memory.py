@@ -6,6 +6,10 @@ Every read and write of the nodes and edges tables. SQL goes through
 SQLite file. Multi-step changes (deleting or merging a node) run in one
 transaction, so a failure leaves nothing half done.
 
+Every query is limited to the current workspace (``db.current_workspace()``,
+set per request with ``db.use_workspace``). On Postgres, row-level security
+enforces the same limit a second time inside the database.
+
 Failures are raised as ``RuntimeError`` (``db.DatabaseError``), which the API
 maps to 503; invalid input is ``ValueError`` (422).
 """
@@ -62,21 +66,23 @@ def _lock_name(tx: db.Tx, content: str) -> None:
     (SQLite already serialises every write transaction.)
     """
     if db.dialect() == "postgres":
-        tx.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (content,))
+        tx.execute("SELECT pg_advisory_xact_lock(hashtext(? || ':' || ?))", (tx.workspace_id, content))
 
 
 def upsert_node(content: str, entity_type: str) -> dict:
     """Return the node named *content*, inserting it if it does not exist."""
     with db.transaction() as tx:
         _lock_name(tx, content)
-        existing = tx.one("SELECT * FROM nodes WHERE content = ? LIMIT 1", (content,))
+        existing = tx.one(
+            "SELECT * FROM nodes WHERE workspace_id = ? AND content = ? LIMIT 1", (tx.workspace_id, content)
+        )
         if existing:
             return existing
         return _first(
             tx.query(
-                "INSERT INTO nodes (id, content, entity_type, strength, access_count, aliases, created_at) "
-                "VALUES (?, ?, ?, 1.0, 0, ?, ?) RETURNING *",
-                (_new_id(), content, entity_type, db.json_param([]), _now()),
+                "INSERT INTO nodes (id, workspace_id, content, entity_type, strength, access_count, aliases, "
+                "created_at) VALUES (?, ?, ?, ?, 1.0, 0, ?, ?) RETURNING *",
+                (_new_id(), tx.workspace_id, content, entity_type, db.json_param([]), _now()),
             ),
             f"Insert of node '{content}'",
         )
@@ -85,7 +91,7 @@ def upsert_node(content: str, entity_type: str) -> dict:
 def get_all_nodes() -> list[dict]:
     """Return every node."""
     with db.transaction() as tx:
-        return tx.query("SELECT * FROM nodes")
+        return tx.query("SELECT * FROM nodes WHERE workspace_id = ?", (tx.workspace_id,))
 
 
 def get_node(node_id: str) -> dict | None:
@@ -93,7 +99,7 @@ def get_node(node_id: str) -> dict | None:
     if not _is_uuid(node_id):
         return None
     with db.transaction() as tx:
-        return tx.one("SELECT * FROM nodes WHERE id = ?", (node_id,))
+        return tx.one("SELECT * FROM nodes WHERE workspace_id = ? AND id = ?", (tx.workspace_id, node_id))
 
 
 def reinforce_node(node_id: str, amount: float = 0.1) -> None:
@@ -105,8 +111,8 @@ def reinforce_node(node_id: str, amount: float = 0.1) -> None:
     with db.transaction() as tx:
         tx.execute(
             "UPDATE nodes SET strength = COALESCE(strength, 1.0) + ?, "
-            "access_count = COALESCE(access_count, 0) + 1 WHERE id = ?",
-            (amount, node_id),
+            "access_count = COALESCE(access_count, 0) + 1 WHERE workspace_id = ? AND id = ?",
+            (amount, tx.workspace_id, node_id),
         )
 
 
@@ -123,12 +129,12 @@ def insert_resolved_node(content: str, entity_type: str, **kwargs) -> dict:
         with db.transaction() as tx:
             return _first(
                 tx.query(
-                    "INSERT INTO nodes (id, content, entity_type, canonical_name, aliases, embedding, "
-                    "pending_review, source_mention, model_used, decided_at, reasoning, "
+                    "INSERT INTO nodes (id, workspace_id, content, entity_type, canonical_name, aliases, "
+                    "embedding, pending_review, source_mention, model_used, decided_at, reasoning, "
                     "strength, access_count, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, 0, ?) RETURNING *",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, 0, ?) RETURNING *",
                     (
-                        _new_id(), content, entity_type,
+                        _new_id(), tx.workspace_id, content, entity_type,
                         kwargs.get("canonical_name"),
                         db.json_param(kwargs.get("aliases") or []),
                         db.json_param(kwargs.get("embedding") or None),
@@ -144,7 +150,9 @@ def insert_resolved_node(content: str, entity_type: str, **kwargs) -> dict:
             )
     except db.IntegrityError:
         with db.transaction() as tx:
-            existing = tx.one("SELECT * FROM nodes WHERE content = ? LIMIT 1", (content,))
+            existing = tx.one(
+                "SELECT * FROM nodes WHERE workspace_id = ? AND content = ? LIMIT 1", (tx.workspace_id, content)
+            )
         if existing is None:
             raise
         return existing
@@ -154,12 +162,15 @@ def _merge_aliases(tx: db.Tx, node_id: str, new_aliases: list[str]) -> None:
     # FOR UPDATE holds the row until commit, so concurrent alias updates queue
     # instead of overwriting each other (SQLite serialises write transactions).
     lock = " FOR UPDATE" if db.dialect() == "postgres" else ""
-    row = tx.one("SELECT aliases FROM nodes WHERE id = ?" + lock, (node_id,))
+    row = tx.one("SELECT aliases FROM nodes WHERE workspace_id = ? AND id = ?" + lock, (tx.workspace_id, node_id))
     if row is None:
         return
     current = _parse_aliases(row.get("aliases"))
     combined = list(dict.fromkeys([*current, *(str(a) for a in new_aliases)]))
-    tx.execute("UPDATE nodes SET aliases = ? WHERE id = ?", (db.json_param(combined), node_id))
+    tx.execute(
+        "UPDATE nodes SET aliases = ? WHERE workspace_id = ? AND id = ?",
+        (db.json_param(combined), tx.workspace_id, node_id),
+    )
 
 
 def update_node_aliases(node_id: str, new_aliases: list[str]) -> None:
@@ -191,11 +202,18 @@ def insert_edge(
             "Edges must connect two distinct nodes."
         )
     with db.transaction() as tx:
+        found = tx.query(
+            "SELECT id FROM nodes WHERE workspace_id = ? AND id IN (?, ?)",
+            (tx.workspace_id, from_id, to_id),
+        ) if _is_uuid(from_id) and _is_uuid(to_id) else []
+        if len(found) != 2:
+            raise ValueError(f"Edge endpoints '{from_id}' and '{to_id}' must both be nodes of this workspace.")
         return _first(
             tx.query(
-                "INSERT INTO edges (id, from_id, to_id, relationship, weight, fact_text, valid_at, "
-                "invalid_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-                (_new_id(), from_id, to_id, relationship, weight, fact_text, valid_at, invalid_at, _now()),
+                "INSERT INTO edges (id, workspace_id, from_id, to_id, relationship, weight, fact_text, "
+                "valid_at, invalid_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+                (_new_id(), tx.workspace_id, from_id, to_id, relationship, weight, fact_text, valid_at,
+                 invalid_at, _now()),
             ),
             f"Insert of edge from '{from_id}' to '{to_id}'",
         )
@@ -204,32 +222,41 @@ def insert_edge(
 def get_all_edges() -> list[dict]:
     """Return every edge."""
     with db.transaction() as tx:
-        return tx.query("SELECT * FROM edges")
+        return tx.query("SELECT * FROM edges WHERE workspace_id = ?", (tx.workspace_id,))
 
 
 def get_active_edges(from_id: str, relationship: str) -> list[dict]:
     """Edges from *from_id* with *relationship* that have not been invalidated."""
     with db.transaction() as tx:
         return tx.query(
-            "SELECT * FROM edges WHERE from_id = ? AND relationship = ? AND invalid_at IS NULL",
-            (from_id, relationship),
+            "SELECT * FROM edges WHERE workspace_id = ? AND from_id = ? AND relationship = ? "
+            "AND invalid_at IS NULL",
+            (tx.workspace_id, from_id, relationship),
         )
 
 
 def update_edge_weight(edge_id: str, new_weight: float) -> None:
     with db.transaction() as tx:
-        tx.execute("UPDATE edges SET weight = ? WHERE id = ?", (new_weight, edge_id))
+        tx.execute(
+            "UPDATE edges SET weight = ? WHERE workspace_id = ? AND id = ?", (new_weight, tx.workspace_id, edge_id)
+        )
 
 
 def update_edge_invalid_at(edge_id: str, invalid_at: str) -> None:
     """Mark an edge as contradicted / expired."""
     with db.transaction() as tx:
-        tx.execute("UPDATE edges SET invalid_at = ? WHERE id = ?", (invalid_at, edge_id))
+        tx.execute(
+            "UPDATE edges SET invalid_at = ? WHERE workspace_id = ? AND id = ?",
+            (invalid_at, tx.workspace_id, edge_id),
+        )
 
 
 def update_edge_fact_text(edge_id: str, fact_text: str) -> None:
     with db.transaction() as tx:
-        tx.execute("UPDATE edges SET fact_text = ? WHERE id = ?", (fact_text, edge_id))
+        tx.execute(
+            "UPDATE edges SET fact_text = ? WHERE workspace_id = ? AND id = ?",
+            (fact_text, tx.workspace_id, edge_id),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -298,20 +325,28 @@ def _is_uuid(value: str) -> bool:
 def get_pending_review_nodes() -> list[dict]:
     """Every node flagged ``pending_review`` by entity resolution."""
     with db.transaction() as tx:
-        return tx.query("SELECT * FROM nodes WHERE pending_review = ?", (True,))
+        return tx.query(
+            "SELECT * FROM nodes WHERE workspace_id = ? AND pending_review = ?", (tx.workspace_id, True)
+        )
 
 
 def clear_pending_review(node_id: str) -> None:
     """Mark a node as reviewed (kept as a separate entity)."""
     with db.transaction() as tx:
-        tx.execute("UPDATE nodes SET pending_review = ? WHERE id = ?", (False, node_id))
+        tx.execute(
+            "UPDATE nodes SET pending_review = ? WHERE workspace_id = ? AND id = ?",
+            (False, tx.workspace_id, node_id),
+        )
 
 
 def delete_node(node_id: str) -> None:
     """Delete a node and every edge that touches it, in one transaction."""
+    if not _is_uuid(node_id):
+        return
     with db.transaction() as tx:
-        tx.execute("DELETE FROM edges WHERE from_id = ? OR to_id = ?", (node_id, node_id))
-        tx.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
+        ws = tx.workspace_id
+        tx.execute("DELETE FROM edges WHERE workspace_id = ? AND (from_id = ? OR to_id = ?)", (ws, node_id, node_id))
+        tx.execute("DELETE FROM nodes WHERE workspace_id = ? AND id = ?", (ws, node_id))
 
 
 def merge_nodes(source_id: str, target_id: str) -> None:
@@ -327,16 +362,44 @@ def merge_nodes(source_id: str, target_id: str) -> None:
     if not _is_uuid(target_id):
         raise ValueError(f"Node '{target_id}' does not exist.")
     with db.transaction() as tx:
-        source = tx.one("SELECT * FROM nodes WHERE id = ?", (source_id,))
+        ws = tx.workspace_id
+        source = tx.one("SELECT * FROM nodes WHERE workspace_id = ? AND id = ?", (ws, source_id))
         if source is None:
             raise ValueError(f"Node '{source_id}' does not exist.")
-        if tx.one("SELECT id FROM nodes WHERE id = ?", (target_id,)) is None:
+        if tx.one("SELECT id FROM nodes WHERE workspace_id = ? AND id = ?", (ws, target_id)) is None:
             raise ValueError(f"Node '{target_id}' does not exist.")
         tx.execute(
-            "DELETE FROM edges WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)",
-            (source_id, target_id, target_id, source_id),
+            "DELETE FROM edges WHERE workspace_id = ? AND "
+            "((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))",
+            (ws, source_id, target_id, target_id, source_id),
         )
-        tx.execute("UPDATE edges SET from_id = ? WHERE from_id = ?", (target_id, source_id))
-        tx.execute("UPDATE edges SET to_id = ? WHERE to_id = ?", (target_id, source_id))
-        tx.execute("DELETE FROM nodes WHERE id = ?", (source_id,))
+        tx.execute("UPDATE edges SET from_id = ? WHERE workspace_id = ? AND from_id = ?", (target_id, ws, source_id))
+        tx.execute("UPDATE edges SET to_id = ? WHERE workspace_id = ? AND to_id = ?", (target_id, ws, source_id))
+        tx.execute("DELETE FROM nodes WHERE workspace_id = ? AND id = ?", (ws, source_id))
         _merge_aliases(tx, target_id, [source["content"], *_parse_aliases(source.get("aliases"))])
+
+
+# ---------------------------------------------------------------------------
+# Workspaces
+# ---------------------------------------------------------------------------
+
+
+def create_workspace(name: str) -> dict:
+    """Create a workspace (an administrative action: not limited to the current one)."""
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("A workspace needs a name.")
+    with db.transaction(admin=True) as tx:
+        return _first(
+            tx.query(
+                "INSERT INTO workspaces (id, name, created_at) VALUES (?, ?, ?) RETURNING *",
+                (_new_id(), name, _now()),
+            ),
+            f"Insert of workspace '{name}'",
+        )
+
+
+def list_workspaces() -> list[dict]:
+    """Every workspace (administrative)."""
+    with db.transaction(admin=True) as tx:
+        return tx.query("SELECT * FROM workspaces ORDER BY created_at, name")

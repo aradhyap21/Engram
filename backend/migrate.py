@@ -95,13 +95,13 @@ def upgrade_tx(tx: db.Tx, dialect: str) -> list[str]:
 
 def upgrade() -> list[str]:
     """Apply every pending migration to the configured database; return their names."""
-    with db.transaction() as tx:
+    with db.transaction(admin=True) as tx:
         return upgrade_tx(tx, db.dialect())
 
 
 def status() -> list[tuple[str, bool]]:
     """``(name, applied)`` for every migration of the configured database."""
-    with db.transaction() as tx:
+    with db.transaction(admin=True) as tx:
         _ensure_table(tx)
         done = _applied(tx)
     return [(m.name, m.version in done) for m in available()]
