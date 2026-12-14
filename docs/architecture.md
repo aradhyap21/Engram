@@ -153,6 +153,17 @@ dropped); `delete` removes the node and its edges.
   parameterised, and a session that runs arbitrary SQL could `RESET ROLE`.
   Migrations and workspace management use `db.transaction(admin=True)`, which
   runs as the tables' owner.
+- **Audit log.** Every create, update (aliases, fact text, review keep),
+  merge, invalidate and delete in `memory.py` writes an `audit_log` row in the
+  same transaction: `actor` (`db.current_actor()`: `api` for HTTP requests
+  until sign-in, `system` otherwise), `at`, `action`, `entity_type`,
+  `entity_id`, `before` and `after` (embeddings left out) and `reason`
+  (conflict-detection or resolution reasoning, or the review decision's
+  reason). A merge is one entry listing the edges moved and dropped; deleting
+  a node logs each of its edges too. Changes that touch nothing (another
+  workspace's id, an alias already present) log nothing, and reinforcing a
+  node on recall is not an edit. The log is append-only: `engram_app` has no
+  UPDATE or DELETE on it, and SQLite triggers refuse both. `GET /audit` reads it.
 - Rows come back as dicts with ids and timestamps as strings, `aliases` and
   `embedding` as lists and `pending_review` as a bool, whichever database is used.
 - Embeddings are stored as JSON; similarity search runs in Python.

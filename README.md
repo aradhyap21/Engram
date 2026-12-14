@@ -197,7 +197,8 @@ Every push to `main` redeploys. Free instances sleep when idle; the first reques
 | `/memory/upload` | POST | Store a PDF or Word file (multipart `file`); long documents are split into chunks |
 | `/graph` | GET | Every node and edge with current decayed weights, for the UI (read-only) |
 | `/review` | GET | Entities flagged `NEEDS_REVIEW`, each with its most similar existing entities |
-| `/review/{id}` | POST | Resolve a review item: `{"action": "keep" \| "merge" \| "delete", "target_id": "…"}` |
+| `/review/{id}` | POST | Resolve a review item: `{"action": "keep" \| "merge" \| "delete", "target_id": "…", "reason": "…"}` (the reason goes to the audit log) |
+| `/audit?entity_id=&limit=&before=` | GET | The workspace's audit log, newest first: who created, merged, edited, invalidated or deleted what, when and why, with the row before and after |
 | `/rlm/query` | POST | Recursive Language Model query over supplied context ([format](docs/rlm/query-structure.md)) |
 
 ### Example
@@ -241,6 +242,7 @@ python -m tests.integration.run_conflict_detection
 - **Browser access** is limited to localhost and the API's own address; requests from other websites are refused. Add trusted origins with `ENGRAM_CORS_ORIGINS`.
 - **API key**: set `ENGRAM_API_KEY` to require an `X-API-Key` header on every API route except `/health`. Enter the key in the web UI's connection settings (the status pill).
 - **Workspaces**: every memory belongs to a workspace, and every query is limited to one. On PostgreSQL, row-level security enforces that again inside the database (requests run as the `engram_app` role the migrations create; the database user in `DATABASE_URL` needs the `CREATEROLE` privilege once, which Supabase's `postgres` user has). Everything currently runs in the default workspace; per-workspace API keys and sign-in come next.
+- **Audit log**: every create, merge, edit, invalidate and delete is recorded (who, when, why, before and after) in the same transaction as the change; requests can add to it but never change or delete it. Read it at `/audit`.
 - **Database**: only the backend connects to Postgres; the connection string never reaches the browser. On Supabase keep row-level security on so the public REST API (`anon` key) can't read or change your data.
 - **RLM deep query** runs LLM-written Python. It is isolated at the OS level — no secrets in its environment, resource limits and, on Linux, no network — but it is not a hardened sandbox. On Windows only the environment, working-directory, time and output limits apply. Read [docs/rlm/security.md](docs/rlm/security.md), and set `ENGRAM_RLM_ENABLED=0` on any server other people can reach.
 

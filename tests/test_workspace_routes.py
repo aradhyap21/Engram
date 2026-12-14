@@ -174,7 +174,7 @@ class TestReview:
         mem.get_node.return_value = {"id": "p"}
         res = client.post("/review/p", json={"action": "keep"})
         assert res.status_code == 200
-        mem.clear_pending_review.assert_called_once_with("p")
+        mem.clear_pending_review.assert_called_once_with("p", reason="review: keep")
 
     def test_merge_requires_target(self, mem):
         mem.get_node.return_value = {"id": "p"}
@@ -186,13 +186,13 @@ class TestReview:
         mem.get_node.return_value = {"id": "p"}
         res = client.post("/review/p", json={"action": "merge", "target_id": "w"})
         assert res.status_code == 200
-        mem.merge_nodes.assert_called_once_with("p", "w")
+        mem.merge_nodes.assert_called_once_with("p", "w", reason="review: merge")
 
     def test_delete_calls_memory(self, mem):
         mem.get_node.return_value = {"id": "p"}
         res = client.post("/review/p", json={"action": "delete"})
         assert res.status_code == 200
-        mem.delete_node.assert_called_once_with("p")
+        mem.delete_node.assert_called_once_with("p", reason="review: delete")
 
     def test_unknown_node_returns_404(self, mem):
         mem.get_node.return_value = None

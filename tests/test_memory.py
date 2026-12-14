@@ -41,13 +41,13 @@ def m(request, tmp_path, monkeypatch):
 
 
 def reset_postgres() -> None:
-    """Drop every Engram table in the test database."""
+    """Drop every table in the test database's public schema (it must be disposable)."""
     import psycopg
 
     with psycopg.connect(PG_URL, autocommit=True) as conn:
-        conn.execute(
-            "DROP TABLE IF EXISTS public.edges, public.nodes, public.workspaces, public.schema_migrations CASCADE"
-        )
+        tables = [r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")]
+        if tables:
+            conn.execute("DROP TABLE " + ", ".join(f'public."{t}"' for t in tables) + " CASCADE")
 
 
 def _node(m, content, pending=False):

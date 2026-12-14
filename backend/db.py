@@ -38,7 +38,7 @@ from datetime import date, datetime
 from typing import Any
 
 #: Columns stored as JSON (jsonb on Postgres, TEXT on SQLite).
-JSON_COLUMNS = frozenset({"aliases", "embedding"})
+JSON_COLUMNS = frozenset({"aliases", "embedding", "before", "after"})
 #: Columns stored as booleans (boolean on Postgres, INTEGER on SQLite).
 BOOL_COLUMNS = frozenset({"pending_review"})
 
@@ -52,6 +52,22 @@ DEFAULT_WORKSPACE_ID = "00000000-0000-0000-0000-000000000001"
 APP_ROLE = "engram_app"
 
 _workspace: ContextVar[str] = ContextVar("engram_workspace", default=DEFAULT_WORKSPACE_ID)
+_actor: ContextVar[str] = ContextVar("engram_actor", default="system")
+
+
+def current_actor() -> str:
+    """Who the audit log records for changes made now (set per request)."""
+    return _actor.get()
+
+
+@contextmanager
+def use_actor(actor: str) -> Iterator[str]:
+    """Record *actor* in the audit log for every change made inside this block."""
+    token = _actor.set(str(actor)[:200] or "system")
+    try:
+        yield _actor.get()
+    finally:
+        _actor.reset(token)
 
 
 def current_workspace() -> str:
@@ -174,9 +190,25 @@ class Tx:
 
 
 def _split_sql(sql: str) -> list[str]:
-    """Split a migration into statements. Migrations keep ``;`` out of strings and comments."""
+    """
+    Split a migration into statements. Migrations keep ``;`` out of strings and
+    comments; the only ``;`` allowed inside a statement is in a
+    ``CREATE TRIGGER … BEGIN …; END`` body.
+    """
     lines = [line for line in sql.splitlines() if not line.strip().startswith("--")]
-    return [s.strip() for s in "\n".join(lines).split(";") if s.strip()]
+    statements: list[str] = []
+    current = ""
+    for part in "\n".join(lines).split(";"):
+        current = f"{current};{part}" if current else part
+        in_trigger = current.strip().upper().startswith("CREATE TRIGGER")
+        if in_trigger and not current.strip().upper().endswith("END"):
+            continue
+        if current.strip():
+            statements.append(current.strip())
+        current = ""
+    if current.strip():
+        statements.append(current.strip())
+    return statements
 
 
 _pool = None
