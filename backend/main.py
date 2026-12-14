@@ -9,6 +9,7 @@ Run from the repository root:
 """
 
 import hmac
+from contextlib import asynccontextmanager
 import os
 import re
 from pathlib import Path
@@ -29,7 +30,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from . import ai
+from . import db
 from . import memory
+from . import migrate
 from . import graph
 from . import upload
 from .rlm.routes import router as rlm_router
@@ -71,7 +74,18 @@ if not _NVIDIA_API_KEY:
 # App creation and CORS
 # ---------------------------------------------------------------------------
 
-app = FastAPI(title="Engram", version="1.0.0")
+@asynccontextmanager
+async def lifespan(_app):
+    """Bring the database schema up to date before serving (ENGRAM_AUTO_MIGRATE=0 skips it)."""
+    if os.getenv("ENGRAM_AUTO_MIGRATE", "1") != "0":
+        applied = await run_in_threadpool(migrate.upgrade)
+        if applied:
+            logging.getLogger("engram.db").info("Applied migrations: %s", ", ".join(applied))
+    yield
+    db.close_pool()
+
+
+app = FastAPI(title="Engram", version="1.0.0", lifespan=lifespan)
 
 # ---------------------------------------------------------------------------
 # Access control
