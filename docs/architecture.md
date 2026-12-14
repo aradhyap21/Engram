@@ -23,7 +23,14 @@ backend/main.py ── FastAPI routes, CORS, error mapping
 
 ### `main.py` — FastAPI application
 - Loads `.env` and requires `SUPABASE_URL`, `SUPABASE_KEY`, `NVIDIA_API_KEY`.
-- Mounts CORS (all origins) and the RLM router at `/rlm`.
+- Checks access on every request (`access_control` middleware):
+  - **Origins**: a request with an `Origin` header is refused with 403 unless the
+    origin is localhost / 127.0.0.1 / `[::1]` (any port), the API's own address
+    (same-origin, so the UI it serves works), or listed in `ENGRAM_CORS_ORIGINS`.
+  - **API key**: if `ENGRAM_API_KEY` is set, `/memory`, `/graph`, `/review` and
+    `/rlm` require it in `X-API-Key` (or `Authorization: Bearer`); otherwise 401.
+- Mounts CORS for the same origins only (methods `GET`/`POST`; headers
+  `Content-Type`, `X-API-Key`, `Authorization`), and the RLM router at `/rlm`.
 - Routes:
   - `GET /health` → `{"status": "ok"}`
   - `POST /memory` `{text}` → `{nodes_stored, edges_stored, node_ids}`

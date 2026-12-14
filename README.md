@@ -246,14 +246,15 @@ All settings are listed in [`.env.example`](.env.example).
 
 ## Roadmap
 
-Engram is heading from a memory graph towards one memory for a whole company: a replacement for RAG first, then an AI CRM built on the same core.
+Engram is heading from a memory graph towards one memory for a whole company: a replacement for RAG first, then an AI CRM built on the same core. Each phase ships on its own.
 
-| Stage | Goal | What it adds |
+| Phase | Goal | What it adds |
 |---|---|---|
 | **Today** | Temporal memory graph | Store text, PDFs and Word files; ask, explain and deep-query; review queue; forgetting curve |
-| **Next** | Replace RAG | Answers cited from the original documents; graph + vector + keyword search; connectors for email, Google Drive / SharePoint and Slack / Teams; an MCP server so AI agents can read and write company memory |
-| **Then** | AI CRM that updates itself | Contacts, companies and deals kept up to date from emails and meetings; changes reviewed, every fact sourced; import from HubSpot / Salesforce |
-| **Later** | One memory for the whole company | Workspaces, roles and an audit trail; retention and "forget" controls; self-hosted or cloud |
+| **0 · Foundations** (in progress) | Safe for a real company | Workspaces with row-level security, sign-in (OIDC) and roles, per-workspace API keys, access by collection, an audit log, pgvector search, background jobs, versioned migrations, Docker image, logs and metrics |
+| **1 · Replace RAG** | Cited answers from company knowledge | Original documents kept; graph + vector + keyword search; answers cited from the sources; edit and forget; a versioned API and an MCP server; connectors for Google Drive / SharePoint, email and Slack / Teams |
+| **2 · AI CRM** | A CRM that updates itself | Contacts, companies and deals kept up to date from emails and meetings; changes reviewed, every fact sourced; import from HubSpot / Salesforce |
+| **3 · Expand** | One memory for the whole company | Other departments on the same memory; company-wide retention and "forget a person"; hosted, self-hosted or both |
 
 ## License
 
