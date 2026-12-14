@@ -8,16 +8,19 @@ Run from the repository root:
     uvicorn backend.main:app --reload
 """
 
-from contextlib import asynccontextmanager
 import os
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlencode
+
+import httpx
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from dotenv import load_dotenv
@@ -29,6 +32,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from . import access
+from . import sso
 from . import ai
 from . import db
 from . import memory
@@ -152,17 +156,25 @@ async def access_control(request, call_next):
     if not request.url.path.startswith(_PROTECTED_PREFIXES):
         return await call_next(request)
     try:
-        principal = await run_in_threadpool(access.authenticate, _sent_key(request))
+        key = _sent_key(request)
+        if not key and request.cookies.get(sso.SESSION_COOKIE):
+            principal = await run_in_threadpool(sso.principal_for, request.cookies[sso.SESSION_COOKIE])
+        else:
+            principal = await run_in_threadpool(access.authenticate, key, allow_local=not sso.enabled())
     except RuntimeError as exc:
         return JSONResponse(status_code=503, content={"error": f"Database error: {exc}"})
     if principal is None:
         return JSONResponse(
             status_code=401,
-            content={"error": "Missing or invalid API key. Send it in the X-API-Key header."},
+            content={"error": "Sign in, or send an API key in the X-API-Key header."},
         )
     scope = _required_scope(request.method, request.url.path)
     if not principal.can(scope):
-        return JSONResponse(status_code=403, content={"error": f"This key lacks the '{scope}' scope."})
+        who = "Your role here" if principal.actor.startswith("user:") else "This key"
+        if principal.actor.startswith("user:") and not principal.scopes:
+            return JSONResponse(status_code=403, content={
+                "error": "You are signed in but not a member of this workspace. Ask an admin to add you."})
+        return JSONResponse(status_code=403, content={"error": f"{who} lacks the '{scope}' permission."})
     request.state.principal = principal
     # Everything this request reads or changes is in the principal's
     # workspace, and the audit log records the principal as the actor.
@@ -973,6 +985,92 @@ def remove_member(user_id: str, request: Request):
     if not _db_call(access.remove_member, user_id, by_role=request.state.principal.role or "admin"):
         raise HTTPException(status_code=404, detail=f"'{user_id}' is not a member of this workspace.")
     return {"status": "removed", "user_id": user_id}
+
+
+# ---------------------------------------------------------------------------
+# Sign-in (OIDC) and sessions — see backend/sso.py
+# ---------------------------------------------------------------------------
+
+
+def _public_url(request: Request) -> str:
+    return (os.getenv("ENGRAM_PUBLIC_URL") or str(request.base_url)).rstrip("/")
+
+
+def _cookie_args(request: Request) -> dict:
+    return {"httponly": True, "samesite": "lax", "secure": _public_url(request).startswith("https://")}
+
+
+@app.get("/auth/providers")
+def auth_providers():
+    """Sign-in providers the web UI can offer (empty when sign-in is off)."""
+    return {"providers": sorted(sso.providers())}
+
+
+@app.get("/auth/login")
+def auth_login(request: Request, provider: str, next: str = "/"):
+    try:
+        url, state_cookie = sso.start_login(provider, f"{_public_url(request)}/auth/callback", next)
+    except sso.SignInError as exc:
+        return JSONResponse(status_code=404, content={"error": str(exc)})
+    except (httpx.HTTPError, KeyError) as exc:
+        return JSONResponse(status_code=502, content={"error": f"The sign-in provider did not answer: {exc}"})
+    response = RedirectResponse(url, status_code=302)
+    response.set_cookie(sso.STATE_COOKIE, state_cookie, max_age=sso.STATE_LIFETIME_SECONDS, path="/auth",
+                        **_cookie_args(request))
+    return response
+
+
+@app.get("/auth/callback")
+def auth_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    try:
+        if error:
+            raise sso.SignInError(f"The sign-in provider said: {error}")
+        user, next_path = sso.finish_login(code, state, request.cookies.get(sso.STATE_COOKIE),
+                                           f"{_public_url(request)}/auth/callback")
+        token = sso.create_session(user)
+    except sso.SignInError as exc:
+        response = RedirectResponse(f"/?{urlencode({'signin_error': str(exc)})}", status_code=302)
+    except (httpx.HTTPError, RuntimeError) as exc:
+        response = RedirectResponse(f"/?{urlencode({'signin_error': f'Sign-in failed: {exc}'})}", status_code=302)
+    else:
+        response = RedirectResponse(next_path, status_code=302)
+        response.set_cookie(sso.SESSION_COOKIE, token, max_age=int(sso.SESSION_LIFETIME.total_seconds()),
+                            path="/", **_cookie_args(request))
+    response.delete_cookie(sso.STATE_COOKIE, path="/auth")
+    return response
+
+
+@app.get("/auth/me")
+def auth_me(request: Request):
+    """The signed-in person, their current workspace and role, and every workspace they belong to."""
+    session = sso.session_for(request.cookies.get(sso.SESSION_COOKIE))
+    if session is None:
+        return JSONResponse(status_code=401, content={"error": "Not signed in.",
+                                                      "providers": sorted(sso.providers())})
+    spaces = sso.memberships(session["user_id"])
+    current = next((w for w in spaces if w["workspace_id"] == session["workspace_id"]), None)
+    return {"email": session["email"], "name": session["name"],
+            "workspace_id": current and current["workspace_id"], "role": current and current["role"],
+            "workspaces": spaces}
+
+
+class WorkspaceChoice(BaseModel):
+    workspace_id: str
+
+
+@app.post("/auth/workspace")
+def auth_switch_workspace(body: WorkspaceChoice, request: Request):
+    if not sso.switch_workspace(request.cookies.get(sso.SESSION_COOKIE, ""), body.workspace_id):
+        return JSONResponse(status_code=403, content={"error": "You are not a member of that workspace."})
+    return {"status": "ok", "workspace_id": body.workspace_id}
+
+
+@app.post("/auth/logout")
+def auth_logout(request: Request):
+    sso.end_session(request.cookies.get(sso.SESSION_COOKIE))
+    response = JSONResponse({"status": "signed out"})
+    response.delete_cookie(sso.SESSION_COOKIE, path="/")
+    return response
 
 
 # ---------------------------------------------------------------------------

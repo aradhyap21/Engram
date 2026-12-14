@@ -156,14 +156,14 @@ def legacy_key() -> str:
     return os.getenv("ENGRAM_API_KEY", "")
 
 
-def authenticate(key: str | None) -> Principal | None:
+def authenticate(key: str | None, *, allow_local: bool = True) -> Principal | None:
     """
     Resolve the key a request sent:
 
     * a workspace API key → that workspace, with the key's scopes;
     * ``ENGRAM_API_KEY`` → the default workspace, every scope;
-    * no key while ``ENGRAM_API_KEY`` is unset (local use) → the default
-      workspace, every scope.
+    * no key while ``ENGRAM_API_KEY`` is unset and *allow_local* (no sign-in
+      configured: local use) → the default workspace, every scope.
 
     Returns None when the request must be refused.
     """
@@ -172,7 +172,7 @@ def authenticate(key: str | None) -> Principal | None:
         if legacy and hmac.compare_digest(key.encode(), legacy.encode()):
             return Principal("api-key:ENGRAM_API_KEY", db.DEFAULT_WORKSPACE_ID, frozenset(SCOPES), "owner")
         return authenticate_key(key)
-    if not legacy:
+    if not legacy and allow_local:
         return Principal("local", db.DEFAULT_WORKSPACE_ID, frozenset(SCOPES), "owner")
     return None
 

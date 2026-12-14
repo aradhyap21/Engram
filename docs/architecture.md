@@ -28,9 +28,18 @@ backend/main.py ── FastAPI routes, CORS, error mapping
   - **Origins**: a request with an `Origin` header is refused with 403 unless the
     origin is localhost / 127.0.0.1 / `[::1]` (any port), the API's own address
     (same-origin, so the UI it serves works), or listed in `ENGRAM_CORS_ORIGINS`.
-  - **API key**: if `ENGRAM_API_KEY` is set, `/memory`, `/graph`, `/review` and
-    `/rlm` require it in `X-API-Key` (or `Authorization: Bearer`); otherwise 401.
-- Mounts CORS for the same origins only (methods `GET`/`POST`; headers
+  - **Who is asking**: on `/memory`, `/graph`, `/review`, `/rlm`, `/audit`,
+    `/workspace` and `/jobs` the request needs a key in `X-API-Key` (or
+    `Authorization: Bearer`) or a sign-in session cookie. A workspace key
+    (`egk_…`, `access.authenticate_key`) or `ENGRAM_API_KEY` gives a
+    `Principal` with a workspace and scopes; a session (`sso.principal_for`)
+    gives the person's current workspace and the scopes of their role. With
+    neither, the request is local (default workspace, every scope) only while
+    `ENGRAM_API_KEY` is unset and sign-in is off; otherwise 401.
+  - **Scopes**: `GET` needs `read`, other methods `write`, `/workspace/keys`
+    and `/workspace/members` `admin`; otherwise 403.
+  - The request then runs inside `db.use_workspace` and `db.use_actor`.
+- Mounts CORS for the same origins only (methods `GET`/`POST`/`DELETE`; headers
   `Content-Type`, `X-API-Key`, `Authorization`), and the RLM router at `/rlm`.
 - Routes:
   - `GET /health` → `{"status": "ok"}`
@@ -222,6 +231,26 @@ The tables are defined by the migrations in
 - `Dockerfile` (python:3.12-slim, non-root, healthcheck) and
   `docker-compose.yml` (image + `pgvector/pgvector:pg16`). CI builds the image
   and starts it against Postgres until `/ready` passes.
+
+### Sign-in (`sso.py`)
+
+OpenID Connect, configured by `ENGRAM_OIDC_PROVIDERS`, `ENGRAM_SECRET_KEY`
+and `ENGRAM_PUBLIC_URL`.
+
+- `GET /auth/login?provider=` fetches the provider's discovery document,
+  stores `state`, `nonce` and a PKCE verifier in a signed cookie
+  (`engram_oidc`, 10 minutes) and redirects.
+- `GET /auth/callback` checks the state, exchanges the code, verifies the ID
+  token against the provider's JWKS (signature, issuer, audience, expiry,
+  nonce) and finds the user: by issuer and subject, or, on first sign-in, by a
+  verified e-mail an admin added as a member. A person with no membership is
+  refused.
+- A session is a random token in the `engram_session` cookie (HttpOnly,
+  SameSite=Lax, Secure over HTTPS); the `sessions` table keeps its SHA-256
+  hash, the user, the current workspace and the expiry (14 days).
+  `POST /auth/workspace` switches workspace, `POST /auth/logout` deletes it.
+- Discovery documents and JWKS are cached for an hour; an unknown key id
+  refetches the JWKS once.
 
 ### Background jobs (`jobs.py`)
 - The `jobs` table (migration 0007) is the queue. `POST /memory/upload`

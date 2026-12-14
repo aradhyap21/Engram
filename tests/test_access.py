@@ -174,7 +174,7 @@ def test_key_cannot_grant_scopes_it_lacks(client, m):  # noqa: F811
 
 
 def test_database_down_is_503(client, monkeypatch):
-    monkeypatch.setattr(access, "authenticate", lambda _k: (_ for _ in ()).throw(db.DatabaseError("down")))
+    monkeypatch.setattr(access, "authenticate", lambda *_a, **_k: (_ for _ in ()).throw(db.DatabaseError("down")))
     assert client.get("/graph").status_code == 503
 
 
