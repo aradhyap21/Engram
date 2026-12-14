@@ -26,6 +26,7 @@ def _make_memory_mock():
     """Return a module-like mock that satisfies graph.top_paths' usage."""
     m = MagicMock(spec=types.ModuleType)
     m.update_node_strength = MagicMock(return_value=None)
+    m.reinforce_node = MagicMock(return_value=None)
     m.update_edge_weight = MagicMock(return_value=None)
     return m
 
@@ -394,11 +395,9 @@ class TestTopPaths:
         mock_mem = MagicMock()
         top_paths(nodes, edges, ["gravity"], memory_module=mock_mem)
 
-        mock_mem.update_node_strength.assert_called_once()
-        node_id, new_strength, new_access_count = mock_mem.update_node_strength.call_args.args
-        assert node_id == "n1"
-        assert new_strength == pytest.approx(1.1)
-        assert new_access_count == 1
+        # One atomic increment per source node (no read-modify-write).
+        mock_mem.reinforce_node.assert_called_once_with("n1", 0.1)
+        mock_mem.update_node_strength.assert_not_called()
 
     def test_decayed_weights_are_not_written_back(self):
         """Decay is computed from weight + created_at each time, so it must never be persisted."""

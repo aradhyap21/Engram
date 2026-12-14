@@ -1,8 +1,8 @@
 # Engram Architecture
 
 Engram is an AI-powered memory engine. Plain text is turned into a knowledge
-graph by an LLM (NVIDIA NIM, `nvidia/nemotron-3.5-lightning-30b-a3b` by default, see `backend/models.py`), stored in Supabase
-(PostgreSQL) with a local SQLite fallback, and retrieved with a pure-Python
+graph by an LLM (NVIDIA NIM, `nvidia/nemotron-3.5-lightning-30b-a3b` by default, see `backend/models.py`), stored in Postgres
+with pgvector (locally or on Supabase), and retrieved with a pure-Python
 Dijkstra traversal over edges weakened by Ebbinghaus forgetting-curve decay.
 
 ```
@@ -14,7 +14,7 @@ backend/main.py ── FastAPI routes, CORS, error mapping
    ├── entity_resolution_v2.py  multi-candidate entity resolution
    ├── conflict_detection.py    temporal conflict detection for exclusive relations
    ├── graph.py                 Ebbinghaus decay + multi-source Dijkstra
-   ├── memory.py                Supabase CRUD with SQLite fallback
+   ├── memory.py                Postgres data layer (db.py, migrate.py, migrations/)
    ├── upload.py                PDF / Word text extraction (/memory/upload)
    └── rlm/                     Recursive Language Model engine (/rlm/query)
 ```
@@ -22,7 +22,7 @@ backend/main.py ── FastAPI routes, CORS, error mapping
 ## Modules
 
 ### `main.py` — FastAPI application
-- Loads `.env` and requires `SUPABASE_URL`, `SUPABASE_KEY`, `NVIDIA_API_KEY`.
+- Loads `.env` and requires `DATABASE_URL` and `NVIDIA_API_KEY`; applies pending migrations at startup (`ENGRAM_AUTO_MIGRATE=0` turns that off).
 - Mounts CORS (all origins) and the RLM router at `/rlm`.
 - Routes:
   - `GET /health` → `{"status": "ok"}`
@@ -119,9 +119,17 @@ name and aliases to the target's aliases and deletes it (edges between the two a
 dropped); `delete` removes the node and its edges.
 
 ### `memory.py` — data layer
-- supabase-py client for all reads and writes.
-- On network errors it falls back to a local SQLite file (`backend/memorymesh.db`, gitignored), opened in WAL mode so the UI's overlapping requests don't fail with "database is locked".
-- Embeddings are stored as JSON; similarity search runs in Python.
+- Plain SQL over a psycopg 3 connection pool (`db.py`), configured by `DATABASE_URL`. The pool opens on first use; prepared statements are off so it also works behind PgBouncer or Supabase's poolers. Database errors surface as `RuntimeError` (HTTP 503).
+- Embeddings live in a pgvector column (`nodes.embedding_vec`, no fixed dimension); `get_similar_candidates` is one cosine-distance query that compares only vectors of the query's dimension, so changing the embedding model never errors.
+- Recall reinforcement is one atomic `UPDATE … strength = strength + 0.1` per node (`reinforce_node`), so concurrent requests never lose increments.
+- `merge_nodes` and `delete_node` run in a single transaction.
+- Rows come back as dicts with string ids, ISO-8601 timestamps and list aliases.
+
+### Migrations (`migrate.py`, `migrations/`)
+- Numbered SQL files applied in order, each in its own transaction, recorded in `schema_migrations`; a Postgres advisory lock stops two instances migrating at once.
+- `0001_initial_schema` creates `nodes` and `edges`, or adopts tables from the older Supabase setup by adding only missing columns.
+- `0002_pgvector_embeddings` enables pgvector, adds `embedding_vec` and copies JSON embeddings into it (the JSON column is kept for rollback).
+- `python -m backend.migrate [--status]` runs them by hand.
 
 ### `rlm/` — Recursive Language Model engine
 - Based on *Recursive Language Models* (Zhang, Kraska, Khattab).
@@ -134,15 +142,17 @@ dropped); `delete` removes the node and its edges.
 
 ## Data model
 
-See [`backend/schema.sql`](../backend/schema.sql).
+Defined by [`backend/migrations/`](../backend/migrations/).
 
 | Table | Key columns |
 |-------|-------------|
-| `nodes` | `id`, `content`, `entity_type`, `canonical_name`, `aliases`, `embedding`, `pending_review`, `strength`, `access_count`, `created_at` |
+| `nodes` | `id`, `content`, `entity_type`, `canonical_name`, `aliases` (jsonb), `embedding_vec` (vector), `pending_review`, `strength`, `access_count`, `created_at` |
 | `edges` | `id`, `from_id`, `to_id`, `relationship`, `fact_text`, `valid_at`, `invalid_at`, `weight`, `created_at` |
 
 ## Testing
 
-- `tests/` — unit tests with mocked Supabase and OpenAI clients (pytest + hypothesis).
-- `tests/integration/` — manual end-to-end scripts that call the real NVIDIA API
-  and use the SQLite fallback. They are not collected by pytest.
+- `tests/` — unit tests with a mocked NVIDIA client, plus database tests (`pg` fixture) against a
+  throwaway Postgres named by `ENGRAM_TEST_DATABASE_URL`; without it those are skipped. CI runs them
+  on a Postgres + pgvector service.
+- `tests/integration/` — manual end-to-end scripts that call the real NVIDIA API. They wipe Engram's
+  tables, so they only run against `ENGRAM_TEST_DATABASE_URL`. They are not collected by pytest.

@@ -25,8 +25,7 @@ mock_entity_resolution = MagicMock()
 
 # Load main.py with env vars set so startup validation passes
 with patch.dict("os.environ", {
-    "SUPABASE_URL": "http://test.supabase.co",
-    "SUPABASE_KEY": "test-key",
+    "DATABASE_URL": "postgresql://placeholder.invalid/engram",
     "NVIDIA_API_KEY": "test-nvidia-key",
 }):
     import backend.main as main  # noqa: E402

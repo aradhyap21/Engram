@@ -1,0 +1,26 @@
+# Local development database: Postgres 16 with pgvector.
+#
+#   docker compose up -d db
+#   DATABASE_URL=postgresql://engram:engram@localhost:5432/engram
+#
+# Engram applies its migrations when it starts. Data persists in the
+# engram-db volume (docker compose down -v deletes it).
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: engram
+      POSTGRES_PASSWORD: engram
+      POSTGRES_DB: engram
+    ports:
+      - "5432:5432"
+    volumes:
+      - engram-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U engram -d engram"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  engram-db:

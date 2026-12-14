@@ -14,7 +14,7 @@ What Engram is, how to use it, what makes it different from RAG, and where it's 
 
 ## Overview
 
-Engram turns plain text into a structured knowledge graph. An LLM (NVIDIA NIM) extracts entities and relationships, which are resolved against existing knowledge, checked for temporal conflicts, and persisted in PostgreSQL (Supabase) with a local SQLite fallback. Retrieval runs Dijkstra over edges whose weights fade over time following the Ebbinghaus forgetting curve, and an LLM can synthesize insights from the resulting paths.
+Engram turns plain text into a structured knowledge graph. An LLM (NVIDIA NIM) extracts entities and relationships, which are resolved against existing knowledge, checked for temporal conflicts, and persisted in PostgreSQL (with pgvector for similarity search), locally or on Supabase. Retrieval runs Dijkstra over edges whose weights fade over time following the Ebbinghaus forgetting curve, and an LLM can synthesize insights from the resulting paths.
 
 ## Features
 
@@ -37,7 +37,7 @@ Browser (frontend/)
             ├── entity_resolution_v2.py  multi-candidate entity resolution
             ├── conflict_detection.py    temporal conflict detection
             ├── graph.py                 Dijkstra + Ebbinghaus decay
-            ├── memory.py                Supabase / SQLite data layer
+            ├── memory.py                Postgres data layer (db.py pool, migrations/)
             ├── upload.py                PDF / Word text extraction
             └── rlm/                     Recursive Language Model engine
 ```
@@ -55,9 +55,11 @@ Engram/
 │   ├── entity_resolution_v2.py  # Entity resolution
 │   ├── conflict_detection.py    # Temporal conflict detection
 │   ├── graph.py                 # Decay + Dijkstra engine
-│   ├── memory.py                # Data layer
+│   ├── memory.py                # Data layer (entities, facts, review queue)
+│   ├── db.py                    # Postgres connection pool and query helpers
+│   ├── migrate.py               # Migration runner (`python -m backend.migrate`)
+│   ├── migrations/              # Versioned SQL migrations (schema, pgvector)
 │   ├── upload.py                # Document parsing
-│   ├── schema.sql               # Database schema
 │   └── rlm/                     # Recursive Language Model engine & routes
 ├── frontend/                    # Web UI (no build step; Cytoscape.js in vendor/)
 ├── tests/                       # Unit tests (pytest)
@@ -66,7 +68,8 @@ Engram/
 │   ├── architecture.md          # Design & module reference
 │   ├── media/                   # Narrated overview video (MP4) and its GIF preview
 │   └── rlm/                     # RLM query format & security notes
-├── .github/workflows/ci.yml     # CI: tests on Python 3.10/3.12/3.13 + lint
+├── .github/workflows/ci.yml     # CI: tests (with Postgres) on Python 3.10/3.12/3.13 + lint
+├── docker-compose.yml           # Local Postgres 16 + pgvector
 ├── .env.example                 # Environment variable template
 ├── pyproject.toml               # Package metadata & tool config
 ├── render.yaml                  # Render deployment blueprint
@@ -79,7 +82,7 @@ Engram/
 ### Prerequisites
 
 - Python 3.10+
-- A [Supabase](https://supabase.com) project
+- Postgres 16 with [pgvector](https://github.com/pgvector/pgvector): either `docker compose up -d db` locally, or a [Supabase](https://supabase.com) project (pgvector is built in)
 - An [NVIDIA NIM](https://build.nvidia.com) API key
 
 ### Installation
@@ -101,12 +104,14 @@ cp .env.example .env
 ```
 
 ```env
-SUPABASE_URL=https://your-project-ref.supabase.co
-SUPABASE_KEY=your-service-role-key
+DATABASE_URL=postgresql://engram:engram@localhost:5432/engram
 NVIDIA_API_KEY=your-nim-api-key
 ```
 
-- **`SUPABASE_KEY` is the `service_role` key**: Supabase dashboard → Project Settings → API Keys → Legacy API Keys → `service_role` (click **Reveal**). The backend is the only thing that talks to Supabase, so it uses this key and row-level security stays **on**; the `anon` key can't write once RLS is enabled. Keep it only in `.env` (git ignores it) and in your host's secret settings — never in the frontend.
+- **`DATABASE_URL`** is a Postgres connection string.
+  - Local: `docker compose up -d db` starts Postgres 16 with pgvector, and the value above connects to it.
+  - Supabase: Project Settings → Database → **Connect** → **Session pooler**, with your database password filled in and `?sslmode=require` on the end. The pooler works over IPv4; the direct connection is IPv6-only.
+  - Keep it only in `.env` (git ignores it) and in your host's secret settings.
 - **`NVIDIA_API_KEY`** comes from [build.nvidia.com](https://build.nvidia.com).
 
 ### Models
@@ -123,26 +128,27 @@ A replacement chat model must support forced tool calls. If you change the embed
 
 ### Database
 
-For a new Supabase project, run [`backend/schema.sql`](backend/schema.sql) once in the Supabase **SQL Editor**. It creates the `nodes` and `edges` tables; leave row-level security on.
+Engram manages its own schema. On startup it applies any pending migrations from [`backend/migrations/`](backend/migrations/), each once, in order, recorded in a `schema_migrations` table. To run them by hand, or check what is applied:
 
-<details>
-<summary>Upgrading a database created by an older version</summary>
-
-Add the `reasoning` column, if the tables predate it:
-
-```sql
-alter table public.nodes add column if not exists reasoning text;
+```bash
+python -m backend.migrate            # apply pending migrations
+python -m backend.migrate --status   # list applied and pending
 ```
 
-Earlier versions wrote decayed weights back into `edges.weight` on every retrieval, so weights shrank each time. Weights are now always stored as `1.0`; undo the old damage with:
+Set `ENGRAM_AUTO_MIGRATE=0` to stop the app migrating on startup, for example when a deploy step runs `python -m backend.migrate` instead.
+
+<details>
+<summary>Upgrading a database from an older version (Supabase REST setup)</summary>
+
+Point `DATABASE_URL` at the same Supabase project and start Engram. The first migration adopts the existing `nodes` and `edges` tables: it adds only the columns they are missing and keeps every row. The second enables pgvector and copies the stored JSON embeddings into a vector column. `SUPABASE_URL` and `SUPABASE_KEY` are no longer used.
+
+Earlier versions also wrote decayed weights back into `edges.weight` on every retrieval, so weights shrank each time. Weights are now always stored as `1.0`; undo the old damage with:
 
 ```sql
 update public.edges set weight = 1.0 where weight <> 1.0;
 ```
 
 </details>
-
-If Supabase is unreachable, the backend falls back to a local SQLite file (`backend/memorymesh.db`, created on first use and ignored by git).
 
 ### Run
 
@@ -173,13 +179,13 @@ A hand-drawn, rotoscoped loader plays while the app connects. The status pill in
 
 1. Sign in to Render with GitHub and allow it to access this repository.
 2. **New → Blueprint**, pick the repository and branch `main`.
-3. Render asks for `SUPABASE_URL`, `SUPABASE_KEY` (the service_role key) and `NVIDIA_API_KEY`; paste them from your `.env`.
+3. Render asks for `DATABASE_URL` and `NVIDIA_API_KEY`; paste them from your `.env`. Use the Supabase **Session pooler** connection string: Render has no IPv6.
 4. When the service is live, copy the generated `ENGRAM_API_KEY` from its **Environment** tab.
 5. Open `https://<your-service>.onrender.com`, click the status pill and paste that key.
 
 The blueprint is set up for a public server:
 
-- `ENGRAM_API_KEY` is **required**: the backend holds the service_role key, so without it anyone with the URL could read and change your memories. Without it, only the page, `/health` and the API docs (`/docs`) load; every data route answers 401.
+- `ENGRAM_API_KEY` is **required**: the backend has full access to your database, so without it anyone with the URL could read and change your memories. Without it, only the page, `/health` and the API docs (`/docs`) load; every data route answers 401.
 - `ENGRAM_RLM_ENABLED=0`: the Deep tab runs model-written code, so it is off on any server others can reach ([why](docs/rlm/security.md)).
 - Uvicorn trusts Render's proxy headers, so the UI works over HTTPS.
 
@@ -222,13 +228,21 @@ pytest -m integration     # tests that call the real NVIDIA API (reads NVIDIA_AP
 pytest --cov=backend      # with coverage (requires pytest-cov)
 ```
 
-Unit tests never touch Supabase or NVIDIA, and `pytest -m integration` uses a placeholder Supabase address, so no test writes to your database.
+Unit tests never touch NVIDIA, and no test touches the database in `DATABASE_URL`.
+
+Database tests run against a **throwaway** Postgres named by `ENGRAM_TEST_DATABASE_URL`: its Engram tables are dropped and re-created for each run. Without it, those tests are skipped.
+
+```bash
+docker compose up -d db
+docker compose exec db createdb -U engram engram_test
+ENGRAM_TEST_DATABASE_URL=postgresql://engram:engram@localhost:5432/engram_test pytest
+```
 
 > **Windows:** if Smart App Control is on, it blocks a compiled module of the `hypothesis` test library and pytest crashes as it finishes, hiding the summary. Run `pytest -p no:hypothesispytest`; no test uses hypothesis.
 
-[GitHub Actions](.github/workflows/ci.yml) runs the unit tests on Python 3.10, 3.12 and 3.13 and a lint check (`ruff check backend tests --select E7,E9,F`, plus a syntax check of the frontend JavaScript) on every pull request and every push to `main`.
+[GitHub Actions](.github/workflows/ci.yml) runs the whole suite, including the database tests on a Postgres + pgvector service, on Python 3.10, 3.12 and 3.13, and a lint check (`ruff check backend tests --select E7,E9,F`, plus a syntax check of the frontend JavaScript) on every pull request and every push to `main`.
 
-Integration scripts call the real NVIDIA API (a few small requests) and always use the local SQLite fallback, never Supabase:
+Integration scripts call the real NVIDIA API (a few small requests). They wipe Engram's tables first, so they only run against `ENGRAM_TEST_DATABASE_URL` and refuse to start without it:
 
 ```bash
 python -m tests.integration.run_entity_resolution
@@ -239,7 +253,7 @@ python -m tests.integration.run_conflict_detection
 
 - **Browser access** is limited to localhost and the API's own address; requests from other websites are refused. Add trusted origins with `ENGRAM_CORS_ORIGINS`.
 - **API key**: set `ENGRAM_API_KEY` to require an `X-API-Key` header on every API route except `/health`. Enter the key in the web UI's connection settings (the status pill).
-- **Supabase**: the backend uses the service_role key with row-level security on, so the public `anon` key can't change your data. Never ship the service_role key to a browser.
+- **Database**: only the backend connects to Postgres, through `DATABASE_URL`. Keep that string out of the frontend and out of git; with Supabase, the browser never needs any Supabase key.
 - **RLM deep query** runs LLM-written Python. It is isolated at the OS level — no secrets in its environment, resource limits and, on Linux, no network — but it is not a hardened sandbox. On Windows only the environment, working-directory, time and output limits apply. Read [docs/rlm/security.md](docs/rlm/security.md), and set `ENGRAM_RLM_ENABLED=0` on any server other people can reach.
 
 All settings are listed in [`.env.example`](.env.example).

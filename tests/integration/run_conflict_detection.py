@@ -1,21 +1,25 @@
 import os
+import sys
+
 from dotenv import load_dotenv
 
-# Point Supabase at an address that cannot resolve *before* importing the
-# backend, so every call falls back to the local SQLite file. load_dotenv does
-# not override variables that are already set, so .env cannot undo this.
-os.environ["SUPABASE_URL"] = "https://local-only.invalid"
-os.environ["SUPABASE_KEY"] = "local-only"
+# These scripts WIPE Engram's tables before they run, so they only ever use
+# a throwaway database: ENGRAM_TEST_DATABASE_URL, never DATABASE_URL.
+# It is set *before* importing the backend; load_dotenv does not override it.
+_TEST_DB = os.environ.get("ENGRAM_TEST_DATABASE_URL", "").strip()
+if not _TEST_DB:
+    sys.exit("Set ENGRAM_TEST_DATABASE_URL to a throwaway Postgres database (its tables are wiped).")
+os.environ["DATABASE_URL"] = _TEST_DB
 load_dotenv()
 
 from backend.main import store_memory, MemoryRequest
-from backend.memory import DB_FILE, _init_local_db, get_all_edges, get_active_edges, get_all_nodes
+from backend import db, migrate
+from backend.memory import get_all_edges, get_active_edges, get_all_nodes
 
 def main():
-    # Setup test by clearing the local db
-    if os.path.exists(DB_FILE):
-        os.remove(DB_FILE)
-    _init_local_db()
+    # Start from empty tables in the throwaway database
+    migrate.migrate()
+    db.execute("truncate edges, nodes")
 
     # Step 1: Insert first mention
     print("Ingesting Fact 1...")

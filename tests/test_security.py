@@ -9,8 +9,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
-os.environ.setdefault("SUPABASE_URL", "http://test.supabase.co")
-os.environ.setdefault("SUPABASE_KEY", "test-key")
 os.environ.setdefault("NVIDIA_API_KEY", "test-nvidia-key")
 
 import backend.main as main  # noqa: E402

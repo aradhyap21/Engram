@@ -176,15 +176,3 @@ def test_relationship_whose_ends_resolve_to_one_node_is_counted_as_skipped(env):
     result = main._ingest_text("...")
     env.mem.insert_edge.assert_not_called()
     assert result == {"nodes_stored": 1, "edges_stored": 0, "relationships_skipped": 1, "node_ids": ["w"]}
-
-
-# ---------------------------------------------------------------------------
-# SQLite fallback: duplicate names return the existing node
-# ---------------------------------------------------------------------------
-
-
-def test_local_insert_of_existing_name_returns_existing_node(tmp_path, monkeypatch):
-    monkeypatch.setattr(real_memory, "DB_FILE", str(tmp_path / "t.db"))
-    first = real_memory._local_insert_resolved_node("London", "place", {})
-    again = real_memory._local_insert_resolved_node("London", "place", {})
-    assert again["id"] == first["id"]

@@ -11,6 +11,7 @@ Run from the repository root:
 import hmac
 import os
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -29,7 +30,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from . import ai
+from . import db
 from . import memory
+from . import migrate
 from . import graph
 from . import upload
 from .rlm.routes import router as rlm_router
@@ -59,19 +62,13 @@ RELATION_CLASSIFICATION = {
     "knows": "cumulative",
 }
 
-_SUPABASE_URL = os.getenv("SUPABASE_URL")
-_SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+_DATABASE_URL = os.getenv("DATABASE_URL")
 _NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY")
 
-if not _SUPABASE_URL:
+if not _DATABASE_URL:
     raise RuntimeError(
-        "SUPABASE_URL is not set. "
-        "Add it to your .env file or set it as an environment variable."
-    )
-if not _SUPABASE_KEY:
-    raise RuntimeError(
-        "SUPABASE_KEY is not set. "
-        "Add it to your .env file or set it as an environment variable."
+        "DATABASE_URL is not set. Add it to your .env file "
+        "(for Supabase: Project Settings → Database → Session pooler connection string)."
     )
 if not _NVIDIA_API_KEY:
     raise RuntimeError(
@@ -83,7 +80,18 @@ if not _NVIDIA_API_KEY:
 # App creation and CORS
 # ---------------------------------------------------------------------------
 
-app = FastAPI(title="Engram", version="1.0.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Apply pending database migrations at startup (ENGRAM_AUTO_MIGRATE=0 turns this off)."""
+    if os.getenv("ENGRAM_AUTO_MIGRATE", "1").strip().lower() not in {"0", "false", "no", "off"}:
+        applied = await run_in_threadpool(migrate.migrate)
+        if applied:
+            logging.getLogger("engram.migrate").info("Applied migrations: %s", ", ".join(applied))
+    yield
+    db.close_pool()
+
+
+app = FastAPI(title="Engram", version="1.0.0", lifespan=lifespan)
 
 # ---------------------------------------------------------------------------
 # Access control
