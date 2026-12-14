@@ -16,13 +16,13 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.8"
-      - key: SUPABASE_URL
-        sync: false
-      - key: SUPABASE_KEY # service_role key: keep it only here and in your local .env
+      # Postgres connection string. On Supabase use the Session pooler string
+      # (Connect -> Session pooler): Render has no IPv6, which the direct one needs.
+      - key: DATABASE_URL
         sync: false
       - key: NVIDIA_API_KEY
         sync: false
-      # Required on a public server: the backend holds the service_role key,
+      # Required on a public server: the backend holds the database password,
       # so without this anyone with the URL could read and change your data.
       - key: ENGRAM_API_KEY
         generateValue: true

@@ -22,6 +22,17 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.12", "3.13"]
+    # Data-layer tests run on SQLite and on this Postgres (pgvector image, so
+    # later vector-search tests can use it too).
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: engram_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
 
@@ -36,9 +47,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      # No secrets needed: tests/conftest.py sets placeholder credentials, every
+      # No secrets needed: tests/conftest.py sets a placeholder NVIDIA key, every
       # external call is mocked, and tests marked `integration` are skipped.
       - name: Run tests
+        env:
+          ENGRAM_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/engram_test
         run: pytest -v -rs
 
   lint:
@@ -62,3 +75,27 @@ jobs:
 
       - name: Check frontend JavaScript syntax
         run: for f in frontend/*.js; do node --check "$f"; done
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: docker build -t engram:ci .
+
+      # Start the image against Postgres with pgvector, as docker-compose.yml
+      # does, and wait until it reports ready (migrations applied).
+      - name: Smoke test
+        run: |
+          docker network create engram
+          docker run -d --name db --network engram -e POSTGRES_HOST_AUTH_METHOD=trust pgvector/pgvector:pg16
+          for i in $(seq 1 30); do docker exec db pg_isready -U postgres && break; sleep 2; done
+          docker run -d --name api --network engram -p 8000:8000 -e NVIDIA_API_KEY=ci \
+            -e DATABASE_URL=postgresql://postgres@db:5432/postgres engram:ci
+          for i in $(seq 1 30); do curl -fs localhost:8000/ready && break; sleep 2; done
+          curl -fs localhost:8000/ready | grep -q '"database":"postgres"'
+          curl -fs localhost:8000/graph
+          docker logs api

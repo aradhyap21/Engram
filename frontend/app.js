@@ -54,7 +54,9 @@ async function api(path, { method = 'GET', json, form } = {}) {
     if (Array.isArray(data?.detail)) msg = data.detail.map((d) => d.msg).join('; ');
     else if (typeof data?.detail === 'string') msg = data.detail;
     if (res.status === 401) {
-      msg = 'This server needs an API key. Add it in the connection settings.';
+      msg = auth.providers.length
+        ? 'Sign in to continue.'
+        : 'This server needs an API key. Add it in the connection settings.';
       setTimeout(() => $('#api-pill').click(), 300);
     }
     throw new ApiError(msg, false, res.status);
@@ -68,6 +70,11 @@ function toast(message, kind = '') {
   t.textContent = message;
   $('#toasts').append(t);
   setTimeout(() => t.remove(), 4500);
+}
+
+/* Change the label of a button that busy() already marked as working. */
+function busyLabel(btn, label) {
+  btn.innerHTML = `<span class="spinner" aria-hidden="true"></span>${esc(label)}`;
 }
 
 function busy(btn, on, label = 'Working…') {
@@ -100,6 +107,80 @@ async function checkHealth() {
   $('#api-text').textContent = online ? 'API online' : 'API offline';
   $('#api-host').textContent = `· ${apiBase.replace(/^https?:\/\//, '')}`;
   return online;
+}
+
+/* ───────────────────────── Sign-in ───────────────────────── */
+
+const auth = { providers: [], me: null };
+
+async function loadAuth() {
+  auth.providers = [];
+  auth.me = null;
+  try {
+    const res = await fetch(`${apiBase}/auth/providers`);
+    if (res.ok) auth.providers = (await res.json()).providers || [];
+    if (auth.providers.length) {
+      const me = await fetch(`${apiBase}/auth/me`);
+      if (me.ok) auth.me = await me.json();
+    }
+  } catch { /* offline: checkHealth reports it */ }
+  renderAuth();
+  return auth;
+}
+
+function renderAuth() {
+  const signedIn = Boolean(auth.me);
+  $('#signin').hidden = !auth.providers.length || signedIn;
+  $('#account').hidden = !signedIn;
+  const buttons = $('#signin-buttons');
+  buttons.innerHTML = '';
+  auth.providers.forEach((name) => {
+    const a = document.createElement('a');
+    a.className = 'btn primary';
+    a.href = `${apiBase}/auth/login?provider=${encodeURIComponent(name)}&next=${encodeURIComponent(location.pathname + location.hash)}`;
+    a.textContent = `Sign in with ${name.charAt(0).toUpperCase()}${name.slice(1)}`;
+    buttons.append(a);
+  });
+  if (!signedIn) return;
+  $('#account-email').textContent = auth.me.email;
+  const select = $('#workspace-select');
+  select.innerHTML = '';
+  auth.me.workspaces.forEach((w) => {
+    const opt = document.createElement('option');
+    opt.value = w.workspace_id;
+    opt.textContent = `${w.name} (${w.role})`;
+    opt.selected = w.workspace_id === auth.me.workspace_id;
+    select.append(opt);
+  });
+  select.disabled = auth.me.workspaces.length < 2;
+  $('#account-role').textContent = auth.me.workspaces.length
+    ? ''
+    : 'You are not a member of any workspace yet. Ask an admin to add your e-mail address.';
+}
+
+function initAuth() {
+  const params = new URLSearchParams(location.search);
+  if (params.has('signin_error')) {
+    setTimeout(() => toast(params.get('signin_error'), 'error'), 500);
+    params.delete('signin_error');
+    history.replaceState(null, '', location.pathname + (params.toString() ? `?${params}` : '') + location.hash);
+  }
+  $('#workspace-select').addEventListener('change', async (e) => {
+    try {
+      await api('/auth/workspace', { method: 'POST', json: { workspace_id: e.target.value } });
+      await loadAuth();
+      await loadGraph();
+      loadCollections();
+      loadReview();
+      toast(`Switched to ${e.target.selectedOptions[0]?.textContent || 'workspace'}.`);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+  $('#signout').addEventListener('click', async () => {
+    try { await api('/auth/logout', { method: 'POST' }); } catch { /* signed out either way */ }
+    location.reload();
+  });
 }
 
 function initSettings() {
@@ -573,12 +654,42 @@ function addRecent(title, meta) {
   list.prepend(li);
 }
 
+/* Collections the person may store facts in; the picker shows only when there are some. */
+async function loadCollections() {
+  let list = [];
+  try { list = (await api('/collections')).collections || []; } catch { /* older server or no access */ }
+  const select = $('#store-collection');
+  const chosen = select.value;
+  select.replaceChildren(new Option('Everyone in the workspace', ''),
+    ...list.map((c) => new Option(c.name, c.id)));
+  select.value = list.some((c) => c.id === chosen) ? chosen : '';
+  $('#collection-row').hidden = !list.length;
+}
+
+function chosenCollection() {
+  return $('#store-collection').value || null;
+}
+
 async function storeText(text, label) {
-  const r = await api('/memory', { method: 'POST', json: { text } });
+  const collection = chosenCollection();
+  const r = await api('/memory', { method: 'POST', json: collection ? { text, collection } : { text } });
   const skipped = r.relationships_skipped ? ` · ${r.relationships_skipped} skipped` : '';
   addRecent(label || text, `+${r.nodes_stored} nodes · +${r.edges_stored} edges${skipped}`);
   toast(`Stored ${plural(r.nodes_stored, 'node')} and ${plural(r.edges_stored, 'edge')}.`);
   await loadGraph({ focusIds: r.node_ids || [] });
+}
+
+/* Uploads run as background jobs: poll until the job finishes. */
+async function waitForJob(job, onProgress) {
+  for (;;) {
+    if (job.status === 'succeeded') return job.result;
+    if (job.status === 'failed' || job.status === 'cancelled') {
+      throw new ApiError((job.last_error || 'The upload failed.').replace(/^\w+Error: /, ''));
+    }
+    onProgress(job.progress || {});
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    job = await api(`/jobs/${encodeURIComponent(job.id)}`);
+  }
 }
 
 async function storeFile(file) {
@@ -593,7 +704,10 @@ async function storeFile(file) {
     } else if (/\.(pdf|docx?)$/.test(name)) {
       const form = new FormData();
       form.append('file', file);
-      const r = await api('/memory/upload', { method: 'POST', form });
+      if (chosenCollection()) form.append('collection', chosenCollection());
+      const { job } = await api('/memory/upload', { method: 'POST', form });
+      const r = await waitForJob(job, (p) => busyLabel(btn,
+        p.total ? `Storing ${file.name}… ${p.done || 0}/${p.total} chunks` : `Storing ${file.name}…`));
       const failed = (r.chunks_failed ? ` · ${r.chunks_failed} chunks failed` : '')
         + (r.relationships_skipped ? ` · ${r.relationships_skipped} links skipped` : '');
       addRecent(file.name, `${plural(r.chunks, 'chunk')} · +${r.nodes_stored} nodes · +${r.edges_stored} edges${failed}`);
@@ -815,6 +929,7 @@ async function boot() {
   const L = window.EngramLoader;
   initTabs();
   initSettings();
+  initAuth();
   initStore();
   initAsk();
   initDeep();
@@ -835,7 +950,14 @@ async function boot() {
     L.finish('API offline');
     return;
   }
+  await loadAuth();
+  if (auth.providers.length && !auth.me && !apiKey) {
+    L.finish('sign in to continue');
+    $('#api-pill').click();
+    return;
+  }
   await loadGraph();
+  loadCollections();
   L.progress(80, 'applying forgetting curve');
   await loadReview();
   L.finish('waking the graph', () => cy.resize());

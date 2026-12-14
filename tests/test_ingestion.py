@@ -102,7 +102,9 @@ def test_merge_into_known_node_records_the_name_as_alias(env):
     env.resolve.return_value = _resolution("MERGE", merge_target_id="w", aliases_to_add=["Watt"])
     env.ai.extract_entities.return_value = _extraction(["The engineer Watt"])
     result = main._ingest_text("...")
-    env.mem.update_node_aliases.assert_called_once_with("w", ["The engineer Watt", "Watt"])
+    env.mem.update_node_aliases.assert_called_once()
+    assert env.mem.update_node_aliases.call_args.args == ("w", ["The engineer Watt", "Watt"])
+    assert env.mem.update_node_aliases.call_args.kwargs["reason"].startswith("entity resolution: MERGE")
     assert result["node_ids"] == ["w"]
 
 
@@ -149,13 +151,16 @@ def test_relation_types_are_normalised_and_valid_at_is_stored(env):
 def test_exclusive_relation_runs_conflict_detection_and_invalidates(env):
     env.mem.get_active_edges.return_value = [{"id": "old", "fact_text": "Sarah lives in Boston"}]
     env.detect.return_value = SimpleNamespace(conflicts=[SimpleNamespace(
-        action="INVALIDATE_EXISTING", existing_edge_id="old", invalid_at="2024-03-01T00:00:00+00:00")])
+        action="INVALIDATE_EXISTING", existing_edge_id="old", invalid_at="2024-03-01T00:00:00+00:00",
+        reasoning="moved")])
     env.ai.extract_entities.return_value = _extraction(
         ["Sarah", "Seattle"], [{"from": "Sarah", "to": "Seattle", "type": "lives in", "valid_at": "2024-03"}])
     result = main._ingest_text("...")
     env.mem.get_active_edges.assert_called_once_with("id-Sarah", "lives_in")
     assert env.detect.call_args.kwargs["extracted_valid_at"] == "2024-03-01T00:00:00+00:00"
-    env.mem.update_edge_invalid_at.assert_called_once_with("old", "2024-03-01T00:00:00+00:00")
+    env.mem.update_edge_invalid_at.assert_called_once()
+    assert env.mem.update_edge_invalid_at.call_args.args == ("old", "2024-03-01T00:00:00+00:00")
+    assert env.mem.update_edge_invalid_at.call_args.kwargs["reason"] == "moved"
     assert result["edges_stored"] == 1
 
 
@@ -179,12 +184,15 @@ def test_relationship_whose_ends_resolve_to_one_node_is_counted_as_skipped(env):
 
 
 # ---------------------------------------------------------------------------
-# SQLite fallback: duplicate names return the existing node
+# SQLite: duplicate names return the existing node
 # ---------------------------------------------------------------------------
 
 
 def test_local_insert_of_existing_name_returns_existing_node(tmp_path, monkeypatch):
-    monkeypatch.setattr(real_memory, "DB_FILE", str(tmp_path / "t.db"))
-    first = real_memory._local_insert_resolved_node("London", "place", {})
-    again = real_memory._local_insert_resolved_node("London", "place", {})
+    from backend import db
+
+    monkeypatch.setenv("ENGRAM_SQLITE_PATH", str(tmp_path / "t.db"))
+    db.reset_sqlite_cache()
+    first = real_memory.insert_resolved_node("London", "place")
+    again = real_memory.insert_resolved_node("London", "place")
     assert again["id"] == first["id"]
