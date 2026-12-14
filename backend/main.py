@@ -559,7 +559,7 @@ def _find_paths(query: str) -> list[dict]:
     if not query.strip():
         return []
     query_entities: list[str] = ai.extract_entities(query).get("entities", [])
-    nodes = memory.get_all_nodes()
+    nodes = memory.get_all_nodes(with_embeddings=False)
     edges = memory.get_all_edges()
     if not nodes or not edges:
         return []
@@ -672,7 +672,7 @@ def get_graph():
     Unlike /memory/retrieve this has no side effects: nothing is strengthened.
     """
     try:
-        nodes = memory.get_all_nodes()
+        nodes = memory.get_all_nodes(with_embeddings=False)
         edges = memory.get_all_edges()
         decayed = graph.apply_decay(edges, nodes) if edges else []
     except RuntimeError as exc:

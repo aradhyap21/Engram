@@ -180,7 +180,18 @@ dropped); `delete` removes the node and its edges.
   UPDATE or DELETE on it, and SQLite triggers refuse both. `GET /audit` reads it.
 - Rows come back as dicts with ids and timestamps as strings, `aliases` and
   `embedding` as lists and `pending_review` as a bool, whichever database is used.
-- Embeddings are stored as JSON; similarity search runs in Python.
+- **Embeddings and similarity search.** On Postgres, `nodes.embedding` is a
+  pgvector `vector` (migration 0006), and `get_similar_candidates` asks the
+  database for the nearest rows by cosine distance. The column has no fixed
+  size because the model is a setting, so the first search with a given size
+  creates a partial HNSW index for it (`nodes_embedding_hnsw_<dims>`: `vector`
+  up to 2000 dimensions, `halfvec` up to 4000; larger sizes are searched
+  without an index), and pgvector 0.8's iterative scan keeps a small
+  workspace's rows reachable in a shared index. Each embedding records its
+  `embedding_model`, and only embeddings of the same size and model (or of
+  unknown model, from before 0006) are compared. On SQLite embeddings are
+  JSON and searched in Python. Retrieval and `/graph` load nodes without
+  their embeddings.
 
 ### `rlm/` — Recursive Language Model engine
 - Based on *Recursive Language Models* (Zhang, Kraska, Khattab).
