@@ -177,7 +177,7 @@ A hand-drawn, rotoscoped loader plays while the app connects. The status pill in
 The [`Dockerfile`](Dockerfile) builds one image that runs the API and the web UI, hosted or self-hosted. [`docker-compose.yml`](docker-compose.yml) starts it with its own Postgres (pgvector):
 
 ```bash
-cp .env.example .env          # set NVIDIA_API_KEY; set ENGRAM_API_KEY if others can reach it
+cp .env.example .env          # set NVIDIA_API_KEY and POSTGRES_PASSWORD; set ENGRAM_API_KEY if others can reach it
 docker compose up --build     # http://localhost:8000
 ```
 
@@ -262,7 +262,7 @@ pytest -m integration     # tests that call the real NVIDIA API (reads NVIDIA_AP
 pytest --cov=backend      # with coverage (requires pytest-cov)
 ```
 
-Unit tests never touch your database or NVIDIA: they use a throwaway SQLite file, even if `.env` sets `DATABASE_URL`. To also run the data-layer tests on PostgreSQL, point `ENGRAM_TEST_DATABASE_URL` at an empty, disposable database (its tables are dropped): `ENGRAM_TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/engram_test pytest`. CI does this.
+Unit tests never touch your database or NVIDIA: they use a throwaway SQLite file, even if `.env` sets `DATABASE_URL`. To also run the data-layer tests on PostgreSQL, point `ENGRAM_TEST_DATABASE_URL` at an empty, disposable database (its tables are dropped): `ENGRAM_TEST_DATABASE_URL=postgresql://postgres@localhost:5432/engram_test pytest`. CI does this.
 
 > **Windows:** if Smart App Control is on, it blocks a compiled module of the `hypothesis` test library and pytest crashes as it finishes, hiding the summary. Run `pytest -p no:hypothesispytest`; no test uses hypothesis.
 

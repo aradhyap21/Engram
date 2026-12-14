@@ -28,7 +28,7 @@ jobs:
       postgres:
         image: pgvector/pgvector:pg16
         env:
-          POSTGRES_PASSWORD: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: engram_test
         ports: ["5432:5432"]
         options: >-
@@ -51,7 +51,7 @@ jobs:
       # external call is mocked, and tests marked `integration` are skipped.
       - name: Run tests
         env:
-          ENGRAM_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/engram_test
+          ENGRAM_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/engram_test
         run: pytest -v -rs
 
   lint:
@@ -91,10 +91,10 @@ jobs:
       - name: Smoke test
         run: |
           docker network create engram
-          docker run -d --name db --network engram -e POSTGRES_PASSWORD=engram pgvector/pgvector:pg16
+          docker run -d --name db --network engram -e POSTGRES_HOST_AUTH_METHOD=trust pgvector/pgvector:pg16
           for i in $(seq 1 30); do docker exec db pg_isready -U postgres && break; sleep 2; done
           docker run -d --name api --network engram -p 8000:8000 -e NVIDIA_API_KEY=ci \
-            -e DATABASE_URL=postgresql://postgres:engram@db:5432/postgres engram:ci
+            -e DATABASE_URL=postgresql://postgres@db:5432/postgres engram:ci
           for i in $(seq 1 30); do curl -fs localhost:8000/ready && break; sleep 2; done
           curl -fs localhost:8000/ready | grep -q '"database":"postgres"'
           curl -fs localhost:8000/graph

@@ -6,7 +6,7 @@ points at an empty, disposable PostgreSQL database, every test runs there as
 well; CI does this. The tables in that database are dropped and recreated by
 the migrations for each test.
 
-    ENGRAM_TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/engram_test pytest
+    ENGRAM_TEST_DATABASE_URL=postgresql://postgres@localhost:5432/engram_test pytest
 """
 
 import os
