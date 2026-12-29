@@ -1,3 +1,5 @@
+<p align="center"><img src="frontend/brand/engram-logo@2x.png" alt="Engram" height="64"></p>
+
 # Engram
 
 AI-powered memory engine that stores knowledge as a causal graph and retrieves it using Ebbinghaus forgetting-curve decay.

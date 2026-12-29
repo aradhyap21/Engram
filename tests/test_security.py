@@ -101,7 +101,8 @@ class TestApiKey:
         assert client.get("/health").status_code == 200
         res = client.get("/")
         assert res.status_code == 200
-        assert "ENGRAM" in res.text
+        assert 'alt="Engram"' in res.text
+        assert client.get("/brand/engram-logo.svg").status_code == 200
 
     def test_no_key_configured_means_open(self, monkeypatch):
         monkeypatch.delenv("ENGRAM_API_KEY")
